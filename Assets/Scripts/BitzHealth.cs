@@ -110,7 +110,9 @@ public sealed class BitzHealth : MonoBehaviour
                     result == BitzReviveResult.Expired ? "This revive attempt expired. Try again." :
                     "Revive is unavailable. Please try again later.";
                 if (result == BitzReviveResult.Pending) reviveButtonText.text = "Check revive status";
-                else if (result == BitzReviveResult.Cancelled || result == BitzReviveResult.Expired) RefreshOption();
+                else if (result == BitzReviveResult.Cancelled || result == BitzReviveResult.Expired ||
+                         (result == BitzReviveResult.Unavailable && reviveButtonText.text == "Check revive status"))
+                    RefreshOption();
                 BitzAds.PreloadInterstitial();
                 RefreshUi();
             });

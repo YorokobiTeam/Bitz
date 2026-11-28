@@ -330,11 +330,11 @@
       "url": "https://packages.unity.com"
     },
     "com.yorokobi.mgads-sdk": {
-      "version": "https://github.com/YorokobiTeam/admob_platform.git?path=packages/com.yorokobi.mgads-sdk#ffc29a6cf3f4ae3413af4c3ac8cbea065bf93bf3",
+      "version": "https://github.com/YorokobiTeam/admob_platform.git?path=packages/com.yorokobi.mgads-sdk#4e9a0bc635e9c3f7593d972dc693b2c8d78e69c8",
       "depth": 0,
       "source": "git",
       "dependencies": {},
-      "hash": "ffc29a6cf3f4ae3413af4c3ac8cbea065bf93bf3"
+      "hash": "4e9a0bc635e9c3f7593d972dc693b2c8d78e69c8"
     },
     "com.unity.modules.accessibility": {
       "version": "1.0.0",

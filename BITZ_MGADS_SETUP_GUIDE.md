@@ -34,22 +34,26 @@ A quick setup guide for teammates to run **Bitz (Unity)** with **Bitz-Server (.N
 
 ### 2.2 Create `Assets/Resources/MGAdsConfig.json`
 1. Copy `Assets/Resources/MGAdsConfig.example.json` to `Assets/Resources/MGAdsConfig.json` (git-ignored).
-2. Fill in your sandbox SDK key and all **3 distinct** ad unit UUIDs:
+2. Set `"environment"` to `"sandbox"` or `"production"`, fill the matching SDK key (`sandboxSdkKey` or `productionSdkKey` — both are optional; leaving the unused one empty is fine), and fill all **3 distinct** ad unit UUIDs:
 
 ```json
 {
-  "sandboxSdkKey": "<YOUR_SANDBOX_SDK_KEY>",
-  "bannerAdUnitId": "<YOUR_BANNER_AD_UNIT_UUID>",
-  "interstitialAdUnitId": "<YOUR_INTERSTITIAL_AD_UNIT_UUID>",
-  "rewardedAdUnitId": "<YOUR_REWARDED_AD_UNIT_UUID>",
+  "environment": "sandbox",
+  "sandboxSdkKey": "",
+  "productionSdkKey": "",
+  "bannerAdUnitId": "",
+  "interstitialAdUnitId": "",
+  "rewardedAdUnitId": "",
   "baseUrl": "",
   "editorMock": false
 }
 ```
 
+- Set `"environment": "sandbox"` with `"sandboxSdkKey": "am_test_..."` for sandbox/testing, or `"environment": "production"` with `"productionSdkKey": "am_live_..."` for live traffic. You can fill both keys and switch just by changing `"environment"`.
+- If the active environment's key is blank or wrong, the game still compiles and runs normally — ads simply stay disabled and report the reason in the status/diagnostics UI.
 - Leave `"baseUrl": ""` to use the default gateway (`https://api.mgads.maik.io.vn`), or set a custom HTTPS gateway URL if testing another deployment.
-- Keep `"editorMock": false` for real sandbox ads (set `true` only if you want offline Editor mock overlays with no network calls).
-- Each format must have its **own** matching ad unit UUID; reusing a banner slot for interstitial/rewarded will fail format validation.
+- Keep `"editorMock": false` for real ads (set `true` only if you want offline Editor mock overlays with no network calls).
+- Each format must have its **own** matching ad unit UUID belonging to the **same app** as the active SDK key; reusing a banner slot for interstitial/rewarded will fail format validation.
 
 ### 2.3 Optional: Configure `Bitz-Server` URL (`Assets/Resources/BitzLocalServerConfig.json`)
 - **Local PC testing (Editor / Development Build):** You can skip this file — Unity automatically connects to `http://127.0.0.1:5030`.

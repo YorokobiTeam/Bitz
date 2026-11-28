@@ -87,6 +87,18 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
                 return;
             }
             var key = Prefix + owner + ".";
+            if (gateway is IBitzSimulatedRewardConfirmation simGateway && simGateway.AllowSimulatedConfirmation)
+            {
+                // The local demo server has no background SSV callback or async receipt endpoint,
+                // so clear leftover awaiting/receipt flags from an interrupted session or sabotage test
+                // while keeping "request" so an unexpired demo attempt can be reused immediately.
+                if (PlayerPrefs.GetInt(key + "awaiting", 0) == 1 ||
+                    !string.IsNullOrEmpty(PlayerPrefs.GetString(key + "receipt", "")) ||
+                    PlayerPrefs.GetInt(key + "expired", 0) == 1)
+                {
+                    ClearPendingPlayback(key);
+                }
+            }
             if (PlayerPrefs.GetInt(key + "expired", 0) == 1) { completed?.Invoke(BitzReviveOption.StartNew); return; }
             if (!string.IsNullOrEmpty(PlayerPrefs.GetString(key + "spend", "")) || !string.IsNullOrEmpty(PlayerPrefs.GetString(key + "receipt", "")) || PlayerPrefs.GetInt(key + "awaiting", 0) == 1)
             { completed?.Invoke(BitzReviveOption.CheckPending); return; }
@@ -267,10 +279,11 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
         PlayerPrefs.SetInt(key + "awaiting", 1);
         PlayerPrefs.Save();
 
+        var usesSimulatedConfirmation = gateway is IBitzSimulatedRewardConfirmation simConfirm && simConfirm.AllowSimulatedConfirmation;
         ReportStatus("Loading rewarded ad...");
         var playback = await presenter.ShowAsync(prepared.AppId, prepared.AdUnitId, prepared.CustomData, signedReceipt =>
         {
-            if (this != null && gateway.CurrentPlayerId == owner && !string.IsNullOrEmpty(signedReceipt))
+            if (!usesSimulatedConfirmation && this != null && gateway.CurrentPlayerId == owner && !string.IsNullOrEmpty(signedReceipt))
             { PlayerPrefs.SetString(key + "receipt", signedReceipt); PlayerPrefs.Save(); }
         });
         if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
@@ -283,8 +296,11 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             var confirmed = await simulated.ConfirmAfterCompletedAdAsync(attempt, playback.receipt);
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
             if (confirmed?.Code == "Granted") return await SpendLife(owner, key);
-            ReportStatus("Could not confirm revive with the game server. Check status shortly.");
-            return BitzReviveResult.Pending;
+            Clear(key);
+            ReportStatus(!string.IsNullOrWhiteSpace(confirmed?.Message)
+                ? confirmed.Message
+                : "Could not confirm revive with the game server. Please try again.");
+            return BitzReviveResult.Unavailable;
         }
 
         if (!string.IsNullOrEmpty(playback.receipt))
@@ -304,7 +320,11 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             var status = await gateway.GetStatusAsync(attempt);
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
             if (status?.Code == "Granted") return await SpendLife(owner, key);
-            if (status?.Code == "Pending" && !status.AttemptExpired)
+            if (status?.Code == "NotFound")
+            { ClearPendingPlayback(key); }
+            else if (status?.Code == "Expired" || status?.Code == "Superseded")
+            { Clear(key); }
+            else if (status?.Code == "Pending" && !status.AttemptExpired)
             { PlayerPrefs.SetInt(key + "awaiting", 0); PlayerPrefs.Save(); }
             if (playback.result == BitzAds.RewardedDisplayResult.Closed)
             {
@@ -332,6 +352,15 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             if (i < 5) await Task.Delay(2000);
         }
         return BitzReviveResult.Pending;
+    }
+
+    private static void ClearPendingPlayback(string key)
+    {
+        PlayerPrefs.DeleteKey(key + "attempt");
+        PlayerPrefs.DeleteKey(key + "receipt");
+        PlayerPrefs.DeleteKey(key + "awaiting");
+        PlayerPrefs.DeleteKey(key + "expired");
+        PlayerPrefs.Save();
     }
 
     private static void Clear(string key)

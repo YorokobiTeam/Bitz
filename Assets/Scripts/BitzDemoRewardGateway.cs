@@ -92,19 +92,31 @@ public sealed class BitzDemoRewardGateway : IBitzRewardGateway, IBitzAutoSignInG
     }
 
     // Read-only status probe: never grants a simulated reward on early close or failed playback.
+    // The local /demo/* server has no asynchronous SSV callback, so if lives == 0 there is no
+    // background grant to wait for; returning NotFound lets the provider clear stale awaiting state.
     public async Task<BitzRewardReply> GetStatusAsync(string attemptId)
     {
         if (!await EnsureSignedInAsync()) return OfflineReply();
         var state = await client.GetStateAsync();
         if (state == null || !state.success) return ErrorReply(state);
-        return new BitzRewardReply { Code = "Pending", AttemptExpired = false, Lives = state.lives };
+        if (state.lives > 0)
+            return new BitzRewardReply { Code = "Granted", Lives = state.lives };
+        return new BitzRewardReply { Code = "NotFound", Lives = state.lives };
     }
 
-    public Task<BitzRewardReply> SubmitReceiptAsync(string receipt)
+    public async Task<BitzRewardReply> SubmitReceiptAsync(string receipt)
     {
-        // Demo HTTP server does not verify signed receipts directly; simulated confirmation is handled
-        // explicitly via ConfirmAfterCompletedAdAsync when allowed in dev builds.
-        return Task.FromResult(new BitzRewardReply { Code = "Pending" });
+        // Demo HTTP server does not verify signed receipts asynchronously; simulated confirmation
+        // only runs immediately after a completed ad via ConfirmAfterCompletedAdAsync.
+        if (!await EnsureSignedInAsync()) return OfflineReply();
+        var state = await client.GetStateAsync();
+        if (state != null && state.success && state.lives > 0)
+            return new BitzRewardReply { Code = "Granted", Lives = state.lives };
+        return new BitzRewardReply
+        {
+            Code = "Rejected",
+            Message = "Previous revive attempt did not finish. Tap Watch ad to revive to try again."
+        };
     }
 
     public async Task<BitzRewardReply> ConfirmAfterCompletedAdAsync(string attemptId, string receipt)

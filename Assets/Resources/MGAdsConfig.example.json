@@ -1,8 +1,10 @@
 {
-  "sandboxSdkKey": "am_test_**********",
-  "bannerAdUnitId": "**********",
-  "interstitialAdUnitId": "**********",
-  "rewardedAdUnitId": "**********",
+  "environment": "sandbox",
+  "sandboxSdkKey": "",
+  "productionSdkKey": "",
+  "bannerAdUnitId": "",
+  "interstitialAdUnitId": "",
+  "rewardedAdUnitId": "",
   "baseUrl": "",
   "editorMock": false
 }
