@@ -1,13 +1,19 @@
 ﻿using System;
 using System.IO;
+using UnityEngine;
 
 public static class Constants
 {
-    public static readonly string APPLICATION_DATA = Path.Join(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "Yorokobi",
-        "Bitz"
-    );
+    public static readonly string APPLICATION_DATA =
+#if (UNITY_ANDROID || UNITY_IOS) && !UNITY_EDITOR
+        Path.Join(Application.persistentDataPath, "Maps");
+#else
+        Path.Join(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Yorokobi",
+            "Bitz"
+        );
+#endif
     public static readonly string CACHE_METADATA = Path.Join(APPLICATION_DATA, "cache", "metadata");
     public static readonly string CACHE_FILES = Path.Join(APPLICATION_DATA, "cache", "files");
     public static readonly string HISTORY_FILE = Path.Join(APPLICATION_DATA, "history.bitz.data");

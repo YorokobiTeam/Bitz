@@ -1,9 +1,11 @@
 using System;
+using System.Collections;
 using UnityEngine;
+using UnityEngine.Networking;
 using UnityEngine.SceneManagement;
 using Yorokobi.mGAds.Api;
 
-// Thin Bitz-specific ad adapter: scene banner rules, player consent toggle, and revive UI bindings.
+// Thin Bitz-specific ad adapter: scene banner rules, player consent toggle, game-server online gate, and revive UI bindings.
 // Config loading, key/env validation, banner overlay + auto-refresh, expiry, and playback safety live in com.yorokobi.mgads-sdk.
 public sealed class BitzAds : MonoBehaviour
 {
@@ -24,25 +26,38 @@ public sealed class BitzAds : MonoBehaviour
         LoadFailed
     }
 
+    [Serializable]
+    private sealed class RewardServerConfigStub
+    {
+        public string serverUrl;
+        public string httpUrl;
+    }
+
     private static BitzAds instance;
     private const string ConsentKey = "bitz.sandboxAdsChoice.v1";
     private const string MainMenuSceneName = "MainMenu";
     private const int BannerRefreshSeconds = 30;
+    private const float HostedHealthProbeIntervalSeconds = 15f;
 
     private bool initializing;
     private bool preloadWhenReady;
     private bool bannerRequested;
+    private bool gameServerOnline;
+    private string hostedHealthUrl;
+    private Coroutine hostedHealthRoutine;
+    private BitzLocalServerClient subscribedLocalClient;
     private string currentSceneName;
-    private string diagnosticStatus = "Advertising has not been initialized.";
-    private string bannerDiagnosticStatus = "Banner has not been loaded.";
+    private string diagnosticStatus = "Waiting for game server connection.";
+    private string bannerDiagnosticStatus = "Waiting for game server connection.";
     private AdFailureReason lastRewardedFailure = AdFailureReason.None;
     private LoadAdError lastRewardedError;
 
     public static bool IsShowing => MGAdsSdk.IsShowingFullScreenAd;
     public static bool IsReady => MGAdsSdk.IsInitialized;
     public static bool IsInitializing => instance != null && instance.initializing;
-    public static bool HasInterstitial => MGAdsSdk.HasReadyInterstitial;
-    public static bool HasBannerLoaded => MGAdsSdk.IsBannerLoaded;
+    public static bool IsGameServerOnline => instance != null && instance.gameServerOnline;
+    public static bool HasInterstitial => IsGameServerOnline && MGAdsSdk.HasReadyInterstitial;
+    public static bool HasBannerLoaded => IsGameServerOnline && MGAdsSdk.IsBannerLoaded;
     public static bool HasBannerAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.BannerAdUnitId);
     public static bool HasInterstitialAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.InterstitialAdUnitId);
     public static bool HasRewardedAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.RewardedAdUnitId);
@@ -106,6 +121,12 @@ public sealed class BitzAds : MonoBehaviour
         if (instance == null) return;
         if (allowed)
         {
+            if (!instance.gameServerOnline)
+            {
+                instance.diagnosticStatus = "Game server is offline; ads paused.";
+                instance.bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+                return;
+            }
             if (MGAdsSdk.IsInitialized)
             {
                 instance.diagnosticStatus = $"Advertising initialized ({ActiveEnvironmentLabel}).";
@@ -135,14 +156,110 @@ public sealed class BitzAds : MonoBehaviour
         instance = go.AddComponent<BitzAds>();
         instance.currentSceneName = SceneManager.GetActiveScene().name;
         SceneManager.sceneLoaded += instance.HandleSceneLoaded;
-        if (AdvertisingAllowed) instance.Initialize();
+    }
+
+    private void Start()
+    {
+        hostedHealthUrl = ResolveHostedHealthUrl();
+        if (!string.IsNullOrEmpty(hostedHealthUrl))
+        {
+            hostedHealthRoutine = StartCoroutine(MonitorHostedServerHealth());
+            return;
+        }
+
+        subscribedLocalClient = BitzLocalServerClient.Shared;
+        if (subscribedLocalClient != null)
+        {
+            subscribedLocalClient.StateChanged += HandleLocalServerStateChanged;
+            HandleLocalServerStateChanged(subscribedLocalClient.State);
+        }
+        else
+        {
+            SetGameServerOnline(false);
+        }
+    }
+
+    private static string ResolveHostedHealthUrl()
+    {
+        var asset = Resources.Load<TextAsset>("BitzRewardServerConfig");
+        if (asset == null) return null;
+        try
+        {
+            var cfg = JsonUtility.FromJson<RewardServerConfigStub>(asset.text);
+            var raw = !string.IsNullOrWhiteSpace(cfg?.httpUrl) ? cfg.httpUrl : cfg?.serverUrl;
+            if (string.IsNullOrWhiteSpace(raw) || !Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri)) return null;
+            if (uri.Scheme != Uri.UriSchemeHttps) return null;
+            return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/') + "/healthz";
+        }
+        catch (Exception) { return null; }
+    }
+
+    private IEnumerator MonitorHostedServerHealth()
+    {
+        while (this != null)
+        {
+            yield return ProbeHostedHealthOnce();
+            yield return new WaitForSecondsRealtime(HostedHealthProbeIntervalSeconds);
+        }
+    }
+
+    private IEnumerator ProbeHostedHealthOnce()
+    {
+        using var req = UnityWebRequest.Get(hostedHealthUrl);
+        req.timeout = 3;
+        yield return req.SendWebRequest();
+        var online = req.result == UnityWebRequest.Result.Success && req.responseCode >= 200 && req.responseCode < 300;
+        SetGameServerOnline(online);
+    }
+
+    private void HandleLocalServerStateChanged(BitzLocalServerClient.ConnectionState state)
+    {
+        SetGameServerOnline(state == BitzLocalServerClient.ConnectionState.Connected);
+    }
+
+    private void SetGameServerOnline(bool online)
+    {
+        var changed = gameServerOnline != online;
+        gameServerOnline = online;
+
+        if (!online)
+        {
+            MGAdsSdk.ResetManagedAds();
+            diagnosticStatus = "Game server is offline; ads paused.";
+            bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+            return;
+        }
+
+        if (!changed || !AdvertisingAllowed) return;
+
+        if (!MGAdsSdk.IsInitialized)
+        {
+            if (IsMainMenuActive()) bannerRequested = true;
+            Initialize();
+            return;
+        }
+
+        diagnosticStatus = $"Advertising initialized ({ActiveEnvironmentLabel}).";
+        if (IsMainMenuActive()) ShowBannerInternal();
+        if (preloadWhenReady)
+        {
+            preloadWhenReady = false;
+            PreloadInterstitial();
+        }
     }
 
     private void HandleSceneLoaded(Scene scene, LoadSceneMode mode)
     {
         currentSceneName = scene.name;
-        if (IsMainMenuActive()) ShowBanner();
-        else MGAdsSdk.HideBanner();
+        if (IsMainMenuActive())
+        {
+            if (gameServerOnline) ShowBanner();
+            else MGAdsSdk.HideBanner();
+        }
+        else
+        {
+            MGAdsSdk.HideBanner();
+        }
     }
 
     private bool IsMainMenuActive() =>
@@ -150,7 +267,7 @@ public sealed class BitzAds : MonoBehaviour
 
     private void Initialize()
     {
-        if (!AdvertisingAllowed || MGAdsSdk.IsInitialized || initializing) return;
+        if (!AdvertisingAllowed || !gameServerOnline || MGAdsSdk.IsInitialized || initializing) return;
         initializing = true;
         diagnosticStatus = "Initializing ads.";
         MGAdsSdk.InitializeFromConfig(HandleInitialized);
@@ -160,6 +277,13 @@ public sealed class BitzAds : MonoBehaviour
     {
         if (this == null) return;
         initializing = false;
+        if (!gameServerOnline)
+        {
+            MGAdsSdk.ResetManagedAds();
+            diagnosticStatus = "Game server is offline; ads paused.";
+            bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+            return;
+        }
         var ok = status != null && status.IsSuccess;
         diagnosticStatus = !AdvertisingAllowed
             ? "Advertising is disabled."
@@ -181,6 +305,13 @@ public sealed class BitzAds : MonoBehaviour
     public static void ShowBanner()
     {
         if (instance == null || !AdvertisingAllowed) return;
+        if (!instance.gameServerOnline)
+        {
+            instance.bannerRequested = true;
+            instance.bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+            MGAdsSdk.HideBanner();
+            return;
+        }
         if (!MGAdsSdk.IsInitialized)
         {
             instance.bannerRequested = true;
@@ -200,7 +331,7 @@ public sealed class BitzAds : MonoBehaviour
 
     private void ShowBannerInternal()
     {
-        if (!AdvertisingAllowed || !MGAdsSdk.IsInitialized) return;
+        if (!AdvertisingAllowed || !gameServerOnline || !MGAdsSdk.IsInitialized) return;
         if (!HasBannerAdUnit)
         {
             bannerDiagnosticStatus = "Banner ad unit is missing.";
@@ -220,6 +351,12 @@ public sealed class BitzAds : MonoBehaviour
     public static void PreloadInterstitial()
     {
         if (instance == null || !AdvertisingAllowed) return;
+        if (!instance.gameServerOnline)
+        {
+            instance.preloadWhenReady = true;
+            instance.diagnosticStatus = "Game server is offline; ads paused.";
+            return;
+        }
         if (!MGAdsSdk.IsInitialized)
         {
             instance.preloadWhenReady = true;
@@ -238,7 +375,11 @@ public sealed class BitzAds : MonoBehaviour
 
     public static void ShowInterstitialThen(Action continueAction)
     {
-        if (instance == null || !AdvertisingAllowed) { continueAction?.Invoke(); return; }
+        if (instance == null || !AdvertisingAllowed || !instance.gameServerOnline)
+        {
+            continueAction?.Invoke();
+            return;
+        }
         MGAdsSdk.ShowInterstitial(
             onFinished: () =>
             {
@@ -352,6 +493,16 @@ public sealed class BitzAds : MonoBehaviour
     private void OnDestroy()
     {
         SceneManager.sceneLoaded -= HandleSceneLoaded;
+        if (subscribedLocalClient != null)
+        {
+            subscribedLocalClient.StateChanged -= HandleLocalServerStateChanged;
+            subscribedLocalClient = null;
+        }
+        if (hostedHealthRoutine != null)
+        {
+            StopCoroutine(hostedHealthRoutine);
+            hostedHealthRoutine = null;
+        }
         if (instance == this)
         {
             MGAdsSdk.ResetManagedAds();

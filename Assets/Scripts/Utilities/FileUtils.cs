@@ -12,8 +12,38 @@ using UnityEngine.Networking;
 
 static class FileUtils
 {
+    [Serializable]
+    private sealed class BundledMapManifest
+    {
+        public BundledMapEntry[] maps;
+    }
+
+    [Serializable]
+    private sealed class BundledMapEntry
+    {
+        public string file;
+        public string identifier;
+    }
+
+    /// <summary>
+    /// On Android/iOS player builds, swaps NAudioImporter (Windows-only) for MobileImporter at runtime
+    /// so bundled song audio decodes without modifying .unity scenes.
+    /// </summary>
+    public static AudioImporter EnsurePlatformAudioImporter(MonoBehaviour host, AudioImporter existing)
+    {
+#if (UNITY_ANDROID || UNITY_IOS) && !UNITY_EDITOR
+        if (existing is MobileImporter) return existing;
+        var mobile = host.GetComponent<MobileImporter>();
+        if (mobile == null) mobile = host.gameObject.AddComponent<MobileImporter>();
+        return mobile;
+#else
+        return existing;
+#endif
+    }
+
     public static Task<string?> OpenFilePicker()
     {
+#if UNITY_STANDALONE_WIN || UNITY_EDITOR_WIN
         var completion = new TaskCompletionSource<string?>();
         var dialogThread = new Thread(() =>
         {
@@ -36,6 +66,94 @@ static class FileUtils
         dialogThread.IsBackground = true;
         dialogThread.Start();
         return completion.Task;
+#else
+        Debug.LogWarning("OpenFilePicker is only available on Windows desktop builds.");
+        return Task.FromResult<string?>(null);
+#endif
+    }
+
+    /// <summary>
+    /// Extracts any bundled .bitzmap files listed in StreamingAssets/Maps/manifest.json into
+    /// Constants.APPLICATION_DATA on first launch (works on both Android APKs and desktop).
+    /// </summary>
+    public static async Task EnsureBundledMapsInstalledAsync(AudioImporter importer)
+    {
+        try
+        {
+            var manifestBytes = await ReadStreamingMapAssetBytesAsync("manifest.json");
+            if (manifestBytes == null || manifestBytes.Length == 0) return;
+
+            var manifest = JsonUtility.FromJson<BundledMapManifest>(System.Text.Encoding.UTF8.GetString(manifestBytes));
+            if (manifest?.maps == null || manifest.maps.Length == 0) return;
+
+            if (!Directory.Exists(Constants.APPLICATION_DATA))
+                Directory.CreateDirectory(Constants.APPLICATION_DATA);
+
+            foreach (var entry in manifest.maps)
+            {
+                if (entry == null || string.IsNullOrWhiteSpace(entry.file) || string.IsNullOrWhiteSpace(entry.identifier))
+                    continue;
+
+                var existingMapFile = Path.Join(Constants.APPLICATION_DATA, entry.identifier.Trim(), Constants.FILENAME_MAP);
+                if (File.Exists(existingMapFile))
+                    continue;
+
+                var tempZipPath = Path.Join(Constants.APPLICATION_DATA, $"bundled_{Guid.NewGuid():N}.bitzmap");
+                try
+                {
+                    var zipBytes = await ReadStreamingMapAssetBytesAsync(entry.file.Trim());
+                    if (zipBytes == null || zipBytes.Length == 0)
+                    {
+                        Debug.LogWarning($"Bundled map '{entry.file}' could not be read from StreamingAssets.");
+                        continue;
+                    }
+                    File.WriteAllBytes(tempZipPath, zipBytes);
+                    await AddNewBitzMap(tempZipPath, importer, null);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"Failed to unpack bundled map '{entry.file}': {ex.Message}");
+                }
+                finally
+                {
+                    if (File.Exists(tempZipPath))
+                    {
+                        try { File.Delete(tempZipPath); } catch { }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"Bundled map check failed: {ex.Message}");
+        }
+    }
+
+    private static async Task<byte[]?> ReadStreamingMapAssetBytesAsync(string fileName)
+    {
+        var streamingRoot = Application.streamingAssetsPath;
+        if (string.IsNullOrWhiteSpace(streamingRoot)) return null;
+
+        // Android packages StreamingAssets inside the APK (jar:file://...), which must be read via UnityWebRequest.
+        if (streamingRoot.Contains("://", StringComparison.Ordinal))
+        {
+            var url = streamingRoot.TrimEnd('/') + "/Maps/" + Uri.EscapeDataString(fileName);
+            using var req = UnityWebRequest.Get(url);
+            var op = req.SendWebRequest();
+            var completion = new TaskCompletionSource<bool>();
+            op.completed += _ => completion.TrySetResult(true);
+            await completion.Task;
+            if (req.result != UnityWebRequest.Result.Success)
+            {
+                Debug.LogWarning($"Could not read StreamingAssets map '{fileName}' ({req.error}).");
+                return null;
+            }
+            return req.downloadHandler.data;
+        }
+
+        var localPath = Path.Combine(streamingRoot, "Maps", fileName);
+        if (!File.Exists(localPath)) return null;
+        return File.ReadAllBytes(localPath);
     }
     //public static void UnzipAllMaps(string path)
     //{
