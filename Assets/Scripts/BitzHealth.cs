@@ -14,6 +14,11 @@ public interface IBitzReviveProvider
 public enum BitzReviveResult { Confirmed, Cancelled, Pending, Unavailable, Expired }
 public enum BitzReviveOption { UseLife, WatchAd, CheckPending, StartNew, Unavailable }
 public interface IBitzReviveOptions { void GetOption(Action<BitzReviveOption> completed); }
+public interface IBitzReviveStatusSource
+{
+    string LastStatusMessage { get; }
+    event Action<string> StatusChanged;
+}
 
 /// <summary>Gameplay HP is separate from the server's player lives.</summary>
 public sealed class BitzHealth : MonoBehaviour
@@ -27,13 +32,16 @@ public sealed class BitzHealth : MonoBehaviour
     public event Action Revived;
 
     private IBitzReviveProvider reviveProvider;
+    private IBitzReviveStatusSource statusSource;
     private Image barFill;
     private Text hpText;
     private Text statusText;
     private GameObject deathPanel;
     private Button reviveButton;
+    private Button backToMenuButton;
     private Text reviveButtonText;
     private bool reviveInProgress;
+    private bool leavingToMenu;
     private bool optionLoading;
 
     private void Awake()
@@ -45,11 +53,26 @@ public sealed class BitzHealth : MonoBehaviour
         RefreshUi();
     }
 
+    private void OnDestroy()
+    {
+        if (statusSource != null) statusSource.StatusChanged -= HandleProviderStatus;
+        statusSource = null;
+    }
+
     public void SetReviveProvider(IBitzReviveProvider provider)
     {
+        if (statusSource != null) statusSource.StatusChanged -= HandleProviderStatus;
         reviveProvider = provider;
+        statusSource = provider as IBitzReviveStatusSource;
+        if (statusSource != null) statusSource.StatusChanged += HandleProviderStatus;
         if (IsDead && provider != null) RefreshOption();
         RefreshUi();
+    }
+
+    private void HandleProviderStatus(string message)
+    {
+        if (this == null || statusText == null || !IsDead || string.IsNullOrEmpty(message)) return;
+        statusText.text = message;
     }
 
     public void RegisterHit(HitResult hit)
@@ -80,10 +103,17 @@ public sealed class BitzHealth : MonoBehaviour
                     Revived?.Invoke();
                     return;
                 }
-                statusText.text = result == BitzReviveResult.Pending ? "Verification is still pending. Check again shortly." :
-                    result == BitzReviveResult.Cancelled ? "The ad was closed. Try again when ready." : "Revive is unavailable. Please try again later.";
+                var detail = statusSource?.LastStatusMessage;
+                statusText.text = !string.IsNullOrEmpty(detail) ? detail :
+                    result == BitzReviveResult.Pending ? "Verification is still pending. Check again shortly." :
+                    result == BitzReviveResult.Cancelled ? "The ad was closed. Try again when ready." :
+                    result == BitzReviveResult.Expired ? "This revive attempt expired. Try again." :
+                    "Revive is unavailable. Please try again later.";
                 if (result == BitzReviveResult.Pending) reviveButtonText.text = "Check revive status";
-                else if (result == BitzReviveResult.Cancelled || result == BitzReviveResult.Expired) RefreshOption();
+                else if (result == BitzReviveResult.Cancelled || result == BitzReviveResult.Expired ||
+                         (result == BitzReviveResult.Unavailable && reviveButtonText.text == "Check revive status"))
+                    RefreshOption();
+                BitzAds.PreloadInterstitial();
                 RefreshUi();
             });
         }
@@ -100,16 +130,28 @@ public sealed class BitzHealth : MonoBehaviour
         if (!IsDead || reviveProvider == null || !(reviveProvider is IBitzReviveOptions options)) return;
         optionLoading = true; statusText.text = "Checking lives..."; RefreshUi();
         var expectedProvider = reviveProvider;
-        options.GetOption(option =>
+        try
         {
-            if (this == null || !IsDead || reviveProvider != expectedProvider) return;
+            options.GetOption(option =>
+            {
+                if (this == null || !IsDead || reviveProvider != expectedProvider) return;
+                optionLoading = false;
+                reviveButtonText.text = option == BitzReviveOption.UseLife ? "Use one life" : option == BitzReviveOption.CheckPending ? "Check revive status" : option == BitzReviveOption.StartNew ? "Start a new ad" : "Watch ad to revive";
+                var detail = statusSource?.LastStatusMessage;
+                statusText.text = !string.IsNullOrEmpty(detail) ? detail :
+                    option == BitzReviveOption.UseLife ? "Use one life to continue." :
+                    option == BitzReviveOption.CheckPending ? "Check the status of your revive." :
+                    option == BitzReviveOption.StartNew ? "This attempt expired. Starting a new one may cancel a late reward." :
+                    option == BitzReviveOption.WatchAd ? "Watch a rewarded ad to revive." : "Unable to check lives. Please try again.";
+                RefreshUi();
+            });
+        }
+        catch (Exception)
+        {
             optionLoading = false;
-            reviveButtonText.text = option == BitzReviveOption.UseLife ? "Use one life" : option == BitzReviveOption.CheckPending ? "Check revive status" : option == BitzReviveOption.StartNew ? "Start a new ad" : "Watch ad to revive";
-            statusText.text = option == BitzReviveOption.UseLife ? "Use one life to continue." : option == BitzReviveOption.CheckPending ? "Check the status of your revive." :
-                option == BitzReviveOption.StartNew ? "This attempt expired. Starting a new one may cancel a late reward." :
-                option == BitzReviveOption.WatchAd ? "Watch a rewarded ad to revive." : "Unable to check lives. Please try again.";
+            statusText.text = "Unable to check lives. Please try again.";
             RefreshUi();
-        });
+        }
     }
 
     private void RefreshUi()
@@ -121,7 +163,8 @@ public sealed class BitzHealth : MonoBehaviour
         barFill.color = Color.Lerp(new Color(0.94f, 0.23f, 0.25f), new Color(0.26f, 0.86f, 0.54f), fraction);
         hpText.text = $"HP {Current} / {maxHealth}";
         deathPanel.SetActive(IsDead);
-        reviveButton.interactable = IsDead && reviveProvider != null && !reviveInProgress && !optionLoading;
+        reviveButton.interactable = IsDead && !leavingToMenu && reviveProvider != null && !reviveInProgress && !optionLoading;
+        if (backToMenuButton != null) backToMenuButton.interactable = IsDead && !leavingToMenu && !reviveInProgress && !BitzAds.IsShowing;
         if (IsDead && reviveProvider == null) statusText.text = "Ad revive is not connected yet.";
     }
 
@@ -151,7 +194,16 @@ public sealed class BitzHealth : MonoBehaviour
         SetRect(statusText.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), new Vector2(0, 30), new Vector2(530, 80), new Vector2(.5f, .5f));
         reviveButton = MakeButton("Watch ad to revive", panel.transform, new Vector2(0, -62), RequestRevive);
         reviveButtonText = reviveButton.GetComponentInChildren<Text>();
-        MakeButton("Back to menu", panel.transform, new Vector2(0, -138), () => { Time.timeScale = 1; SceneManager.LoadScene("MainMenu"); });
+        backToMenuButton = MakeButton("Back to menu", panel.transform, new Vector2(0, -138), ReturnToMenu);
+    }
+
+    private void ReturnToMenu()
+    {
+        if (leavingToMenu || reviveInProgress || BitzAds.IsShowing) return;
+        leavingToMenu = true;
+        RefreshUi();
+        Time.timeScale = 1f;
+        BitzAds.ShowInterstitialThen(() => SceneManager.LoadScene("MainMenu"));
     }
 
     private static Image MakeImage(string name, Transform parent, Color color)

@@ -74,6 +74,8 @@ public class MainMenuController : MonoBehaviour
         openFileButton.clicked += OpenFileButton_clicked;
 
         ui.rootVisualElement.RegisterCallback<NavigationMoveEvent>(HandleNavigation);
+        this.audioImporter = FileUtils.EnsurePlatformAudioImporter(this, this.audioImporter);
+        await FileUtils.EnsureBundledMapsInstalledAsync(this.audioImporter);
         await ReloadMaps();
         RelinkClasses();
         if (this.mapMetadataObjects.Count > 0)

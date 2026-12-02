@@ -1,5 +1,6 @@
 {
-  "sandboxSdkKey": "",
+  "sdkKey": "",
+  "bannerAdUnitId": "",
   "interstitialAdUnitId": "",
   "rewardedAdUnitId": "",
   "baseUrl": "",

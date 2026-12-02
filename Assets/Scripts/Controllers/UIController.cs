@@ -36,6 +36,7 @@ public class UIController : MonoBehaviour
         ReadOnlySpan<byte> albumCoverTextureData;
         bgTexture = new(Screen.width, Screen.height);
         albumCoverTexture = new(200, 200);
+        importer = FileUtils.EnsurePlatformAudioImporter(this, importer);
         importer.Loaded += OnAudioLoaded;
 
         bgTextureData = File.ReadAllBytes(gameData.backgroundImageDir);

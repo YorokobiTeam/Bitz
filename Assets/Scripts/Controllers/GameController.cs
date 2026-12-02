@@ -29,10 +29,21 @@ public class GameController : MonoBehaviour
         health.Died += HandleDeath;
         health.Revived += HandleRevive;
         rewardGateway = BitzMagicRewardGateway.CreateIfConfigured();
+        IBitzRewardGateway activeGateway = null;
         if (rewardGateway != null)
         {
+            activeGateway = rewardGateway;
+        }
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        else if (BitzLocalServerClient.Shared != null)
+        {
+            activeGateway = new BitzDemoRewardGateway(BitzLocalServerClient.Shared);
+        }
+#endif
+        if (activeGateway != null)
+        {
             var provider = gameObject.AddComponent<BitzRewardedReviveProvider>();
-            provider.Configure(rewardGateway);
+            provider.Configure(activeGateway);
             health.SetReviveProvider(provider);
         }
     }
@@ -40,13 +51,17 @@ public class GameController : MonoBehaviour
     private void HandleDeath()
     {
         beatController.PauseBeats();
+        beatController.ClearMissedBeats();
         uiController.musicPlayer.Pause();
+        BitzAds.PreloadInterstitial();
     }
 
     private void HandleRevive()
     {
+        beatController.ClearMissedBeats();
         uiController.musicPlayer.UnPause();
         beatController.StartBeats();
+        BitzAds.PreloadInterstitial();
     }
 
     public void Start()
@@ -67,6 +82,7 @@ public class GameController : MonoBehaviour
         uiController.OnUpdateGameState += HandleGameStateUpdate;
         retryButton.onClick.AddListener(Retry);
         backHomeButton.onClick.AddListener(BackHome);
+        BitzAds.PreloadInterstitial();
     }
 
     private void HandleHealthHit(HitResult hitResult, float _) => health.RegisterHit(hitResult);
@@ -130,14 +146,15 @@ public class GameController : MonoBehaviour
 
     public void Hit(InputAction.CallbackContext callback)
     {
-        if (BitzAds.IsShowing || health.IsDead) return;
-        this.beatController.TryHit(callback);
-
+        if (BitzAds.IsShowing || health.IsDead || Time.timeScale == 0f) return;
+        beatController.TryHit(callback);
     }
+
     private void PlayHitSound(InputAction.CallbackContext callback)
     {
-        if (!BitzAds.IsShowing && !health.IsDead) this.hitSfx.Play();
+        if (!BitzAds.IsShowing && !health.IsDead && Time.timeScale != 0f) hitSfx.Play();
     }
+
     public TMP_Text hitComboText;
     private int comboCount;
 
@@ -176,6 +193,13 @@ public class GameController : MonoBehaviour
         this.scoreText.text = UIUtils.GetScoreText(this.gameData.score, 9);
     }
 
+    public void HitDirection(BeatDirection dir)
+    {
+        if (BitzAds.IsShowing || health.IsDead || Time.timeScale == 0f) return;
+        hitSfx.Play();
+        beatController.TryHit(dir);
+    }
+
     public void Retry()
     {
         BitzAds.ShowInterstitialThen(() => SceneManager.LoadScene("BitzPlayer"));
@@ -185,6 +209,5 @@ public class GameController : MonoBehaviour
     {
         BitzAds.ShowInterstitialThen(() => SceneManager.LoadScene("MainMenu"));
     }
-
 
 }

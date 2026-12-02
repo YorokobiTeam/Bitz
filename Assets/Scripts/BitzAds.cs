@@ -1,45 +1,118 @@
 using System;
+using System.Collections;
 using UnityEngine;
+using UnityEngine.Networking;
+using UnityEngine.SceneManagement;
 using Yorokobi.mGAds.Api;
 
-// This service is invoked on Unity's main thread. A missing configuration leaves the game ad-free.
+// Thin Bitz-specific ad adapter: scene banner rules, player consent toggle, game-server online gate, and revive UI bindings.
+// Config loading, key/env validation, banner overlay + auto-refresh, expiry, and playback safety live in com.yorokobi.mgads-sdk.
 public sealed class BitzAds : MonoBehaviour
 {
     public enum RewardedDisplayResult { Unavailable, Closed, VerificationPending }
-    [Serializable]
-    private sealed class Settings
+
+    public enum AdFailureReason
     {
-        public string sandboxSdkKey;
-        public string interstitialAdUnitId;
-        public string rewardedAdUnitId;
-        public string baseUrl;
-        public bool editorMock;
+        None,
+        AdvertisingNotAllowed,
+        SdkNotReady,
+        NotConfigured,
+        Busy,
+        NoFill,
+        FormatMismatch,
+        NetworkError,
+        VerificationRejected,
+        PlaybackAborted,
+        LoadFailed
+    }
+
+    [Serializable]
+    private sealed class RewardServerConfigStub
+    {
+        public string serverUrl;
+        public string httpUrl;
     }
 
     private static BitzAds instance;
     private const string ConsentKey = "bitz.sandboxAdsChoice.v1";
-    private Settings settings;
-    private bool ready;
-    private bool initializing;
-    private bool loading;
-    private bool showing;
-    private int generation;
-    private float loadedAt;
-    private InterstitialAd interstitial;
-    private RewardedAd rewarded;
-    private bool rewardLoading;
-    private bool preloadWhenReady;
-    private string diagnosticStatus = "Advertising has not been initialized.";
-    private string verifiedAppId;
-    private Action<RewardedDisplayResult, string> rewardFinished;
-    private string earnedReceipt;
+    private const string MainMenuSceneName = "MainMenu";
+    private const int BannerRefreshSeconds = 30;
+    private const float HostedHealthProbeIntervalSeconds = 15f;
 
-    public static bool IsShowing => instance != null && instance.showing;
-    public static bool IsReady => instance != null && instance.ready;
-    public static bool HasInterstitial => instance != null && instance.interstitial != null;
+    private bool initializing;
+    private bool preloadWhenReady;
+    private bool bannerRequested;
+    private bool gameServerOnline;
+    private string hostedHealthUrl;
+    private Coroutine hostedHealthRoutine;
+    private BitzLocalServerClient subscribedLocalClient;
+    private string currentSceneName;
+    private string diagnosticStatus = "Waiting for game server connection.";
+    private string bannerDiagnosticStatus = "Waiting for game server connection.";
+    private AdFailureReason lastRewardedFailure = AdFailureReason.None;
+    private LoadAdError lastRewardedError;
+
+    public static bool IsShowing => MGAdsSdk.IsShowingFullScreenAd;
+    public static bool IsReady => MGAdsSdk.IsInitialized;
+    public static bool IsInitializing => instance != null && instance.initializing;
+    public static bool IsGameServerOnline => instance != null && instance.gameServerOnline;
+    public static bool HasInterstitial => IsGameServerOnline && MGAdsSdk.HasReadyInterstitial;
+    public static bool HasBannerLoaded => IsGameServerOnline && MGAdsSdk.IsBannerLoaded;
+    public static bool HasBannerAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.BannerAdUnitId);
+    public static bool HasInterstitialAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.InterstitialAdUnitId);
+    public static bool HasRewardedAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.RewardedAdUnitId);
     public static string DiagnosticStatus => instance == null ? "Advertising service is unavailable." : instance.diagnosticStatus;
+    public static string BannerDiagnosticStatus => instance == null ? "Advertising service is unavailable." : instance.bannerDiagnosticStatus;
+    public static string ActiveEnvironmentLabel => MGAdsSdk.ActiveEnvironmentLabel;
+    public static AdFailureReason LastRewardedFailure => instance == null ? AdFailureReason.NotConfigured : instance.lastRewardedFailure;
     public static bool HasAdvertisingChoice => PlayerPrefs.HasKey(ConsentKey);
     public static bool AdvertisingAllowed => PlayerPrefs.GetInt(ConsentKey, 0) == 1;
+
+    internal static string VerifiedAppId => MGAdsSdk.VerifiedAppId;
+    internal static string ConfiguredRewardedAdUnitId => MGAdsSdk.LoadedSettings?.RewardedAdUnitId;
+
+    public static AdFailureReason CheckRewardedAvailability()
+    {
+        if (instance == null) return AdFailureReason.NotConfigured;
+        if (!AdvertisingAllowed) return AdFailureReason.AdvertisingNotAllowed;
+        if (MGAdsSdk.IsShowingFullScreenAd || MGAdsSdk.IsLoadingRewarded) return AdFailureReason.Busy;
+        if (!MGAdsSdk.IsInitialized)
+        {
+            if (!instance.initializing)
+            {
+                instance.Initialize();
+                if (!instance.initializing && !string.IsNullOrEmpty(MGAdsSdk.LastConfigError))
+                    return AdFailureReason.NotConfigured;
+            }
+            return AdFailureReason.SdkNotReady;
+        }
+        if (string.IsNullOrWhiteSpace(VerifiedAppId) || !HasRewardedAdUnit)
+            return AdFailureReason.NotConfigured;
+        return AdFailureReason.None;
+    }
+
+    public static string DescribeFailure(AdFailureReason reason)
+    {
+        switch (reason)
+        {
+            case AdFailureReason.AdvertisingNotAllowed:
+                return "Ads are disabled. Enable ads in Main Menu -> Ad Privacy.";
+            case AdFailureReason.SdkNotReady:
+                if (instance != null && !instance.initializing && !string.IsNullOrEmpty(MGAdsSdk.LastConfigError))
+                    return MGAdsSdk.LastConfigError;
+                return "Ads are still initializing. Please try again in a moment.";
+            case AdFailureReason.NotConfigured:
+                return !string.IsNullOrEmpty(MGAdsSdk.LastConfigError)
+                    ? MGAdsSdk.LastConfigError
+                    : "Ads are not configured in MGAdsConfig.json.";
+            case AdFailureReason.Busy:
+                return "An ad is already loading or showing.";
+            default:
+                return instance?.lastRewardedError != null
+                    ? instance.lastRewardedError.DescribeForUser()
+                    : "Revive is unavailable. Please try again later.";
+        }
+    }
 
     public static void SetAdvertisingAllowed(bool allowed)
     {
@@ -48,18 +121,30 @@ public sealed class BitzAds : MonoBehaviour
         if (instance == null) return;
         if (allowed)
         {
-            if (instance.ready) instance.diagnosticStatus = "Advertising initialized.";
-            else instance.Initialize();
+            if (!instance.gameServerOnline)
+            {
+                instance.diagnosticStatus = "Game server is offline; ads paused.";
+                instance.bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+                return;
+            }
+            if (MGAdsSdk.IsInitialized)
+            {
+                instance.diagnosticStatus = $"Advertising initialized ({ActiveEnvironmentLabel}).";
+                if (instance.IsMainMenuActive()) instance.ShowBannerInternal();
+            }
+            else
+            {
+                if (instance.IsMainMenuActive()) instance.bannerRequested = true;
+                instance.Initialize();
+            }
         }
         else
         {
-            instance.generation++;
-            instance.loading = false;
             instance.preloadWhenReady = false;
+            instance.bannerRequested = false;
             instance.diagnosticStatus = "Advertising is disabled.";
-            instance.interstitial?.Destroy();
-            instance.interstitial = null;
-            instance.FinishRewarded(RewardedDisplayResult.Unavailable);
+            instance.bannerDiagnosticStatus = "Advertising is disabled.";
+            MGAdsSdk.ResetManagedAds();
         }
     }
 
@@ -69,229 +154,359 @@ public sealed class BitzAds : MonoBehaviour
         var go = new GameObject("Bitz mGAds");
         DontDestroyOnLoad(go);
         instance = go.AddComponent<BitzAds>();
-        instance.LoadSettings();
-        if (AdvertisingAllowed) instance.Initialize();
+        instance.currentSceneName = SceneManager.GetActiveScene().name;
+        SceneManager.sceneLoaded += instance.HandleSceneLoaded;
     }
 
-    private void LoadSettings()
+    private void Start()
     {
-        var config = Resources.Load<TextAsset>("MGAdsConfig");
-        if (config == null) { diagnosticStatus = "mGAds configuration is missing."; return; }
-        try { settings = JsonUtility.FromJson<Settings>(config.text); }
-        catch (Exception e) { Debug.LogWarning("mGAds configuration could not be read: " + e.Message); return; }
+        hostedHealthUrl = ResolveHostedHealthUrl();
+        if (!string.IsNullOrEmpty(hostedHealthUrl))
+        {
+            hostedHealthRoutine = StartCoroutine(MonitorHostedServerHealth());
+            return;
+        }
+
+        subscribedLocalClient = BitzLocalServerClient.Shared;
+        if (subscribedLocalClient != null)
+        {
+            subscribedLocalClient.StateChanged += HandleLocalServerStateChanged;
+            HandleLocalServerStateChanged(subscribedLocalClient.State);
+        }
+        else
+        {
+            SetGameServerOnline(false);
+        }
     }
+
+    private static string ResolveHostedHealthUrl()
+    {
+        var asset = Resources.Load<TextAsset>("BitzRewardServerConfig");
+        if (asset == null) return null;
+        try
+        {
+            var cfg = JsonUtility.FromJson<RewardServerConfigStub>(asset.text);
+            var raw = !string.IsNullOrWhiteSpace(cfg?.httpUrl) ? cfg.httpUrl : cfg?.serverUrl;
+            if (string.IsNullOrWhiteSpace(raw) || !Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var uri)) return null;
+            if (uri.Scheme != Uri.UriSchemeHttps) return null;
+            return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/') + "/healthz";
+        }
+        catch (Exception) { return null; }
+    }
+
+    private IEnumerator MonitorHostedServerHealth()
+    {
+        while (this != null)
+        {
+            yield return ProbeHostedHealthOnce();
+            yield return new WaitForSecondsRealtime(HostedHealthProbeIntervalSeconds);
+        }
+    }
+
+    private IEnumerator ProbeHostedHealthOnce()
+    {
+        using var req = UnityWebRequest.Get(hostedHealthUrl);
+        req.timeout = 3;
+        yield return req.SendWebRequest();
+        var online = req.result == UnityWebRequest.Result.Success && req.responseCode >= 200 && req.responseCode < 300;
+        SetGameServerOnline(online);
+    }
+
+    private void HandleLocalServerStateChanged(BitzLocalServerClient.ConnectionState state)
+    {
+        SetGameServerOnline(state == BitzLocalServerClient.ConnectionState.Connected);
+    }
+
+    private void SetGameServerOnline(bool online)
+    {
+        var changed = gameServerOnline != online;
+        gameServerOnline = online;
+
+        if (!online)
+        {
+            MGAdsSdk.ResetManagedAds();
+            diagnosticStatus = "Game server is offline; ads paused.";
+            bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+            return;
+        }
+
+        if (!changed || !AdvertisingAllowed) return;
+
+        if (!MGAdsSdk.IsInitialized)
+        {
+            if (IsMainMenuActive()) bannerRequested = true;
+            Initialize();
+            return;
+        }
+
+        diagnosticStatus = $"Advertising initialized ({ActiveEnvironmentLabel}).";
+        if (IsMainMenuActive()) ShowBannerInternal();
+        if (preloadWhenReady)
+        {
+            preloadWhenReady = false;
+            PreloadInterstitial();
+        }
+    }
+
+    private void HandleSceneLoaded(Scene scene, LoadSceneMode mode)
+    {
+        currentSceneName = scene.name;
+        if (IsMainMenuActive())
+        {
+            if (gameServerOnline) ShowBanner();
+            else MGAdsSdk.HideBanner();
+        }
+        else
+        {
+            MGAdsSdk.HideBanner();
+        }
+    }
+
+    private bool IsMainMenuActive() =>
+        string.Equals(currentSceneName, MainMenuSceneName, StringComparison.OrdinalIgnoreCase);
 
     private void Initialize()
     {
-        if (!AdvertisingAllowed || settings == null || ready || initializing) return;
-#if UNITY_EDITOR
-        if (settings.editorMock)
-        {
-            initializing = true;
-            diagnosticStatus = "Initializing editor mock ads.";
-            MGAdsSdk.InitializeMock(HandleInitialized);
-            return;
-        }
-#endif
-        if (string.IsNullOrWhiteSpace(settings.sandboxSdkKey)) { diagnosticStatus = "Sandbox SDK key is missing."; return; }
-        var sdkConfig = new MGAdsConfig { Environment = MGAdsEnvironment.Sandbox, LogLevel = MGAdsLogLevel.Info };
-        if (!string.IsNullOrWhiteSpace(settings.baseUrl)) sdkConfig.BaseUrl = settings.baseUrl.Trim();
+        if (!AdvertisingAllowed || !gameServerOnline || MGAdsSdk.IsInitialized || initializing) return;
         initializing = true;
-        diagnosticStatus = "Initializing sandbox ads.";
-        MGAdsSdk.Initialize(settings.sandboxSdkKey.Trim(), sdkConfig, HandleInitialized);
+        diagnosticStatus = "Initializing ads.";
+        MGAdsSdk.InitializeFromConfig(HandleInitialized);
     }
 
     private void HandleInitialized(InitializationStatus status)
     {
         if (this == null) return;
         initializing = false;
-        ready = status.IsSuccess;
-        verifiedAppId = ready ? status.AppId : null;
-        diagnosticStatus = !AdvertisingAllowed ? "Advertising is disabled." : ready ? "Advertising initialized." : $"Initialization failed: {status.ErrorCode} (HTTP {status.HttpStatus}).";
-        if (!ready) Debug.LogWarning($"mGAds initialization failed: {status.ErrorCode}");
+        if (!gameServerOnline)
+        {
+            MGAdsSdk.ResetManagedAds();
+            diagnosticStatus = "Game server is offline; ads paused.";
+            bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+            return;
+        }
+        var ok = status != null && status.IsSuccess;
+        diagnosticStatus = !AdvertisingAllowed
+            ? "Advertising is disabled."
+            : ok
+                ? $"Advertising initialized ({ActiveEnvironmentLabel})."
+                : !string.IsNullOrEmpty(MGAdsSdk.LastConfigError)
+                    ? MGAdsSdk.LastConfigError
+                    : $"Initialization failed: {status?.ErrorCode} (HTTP {status?.HttpStatus}).";
+
         var shouldPreload = preloadWhenReady;
         preloadWhenReady = false;
-        if (ready && shouldPreload && AdvertisingAllowed) Preload();
+        if (ok && shouldPreload && AdvertisingAllowed) PreloadInterstitial();
+
+        var shouldLoadBanner = bannerRequested || IsMainMenuActive();
+        bannerRequested = false;
+        if (ok && shouldLoadBanner && AdvertisingAllowed && HasBannerAdUnit) ShowBannerInternal();
+    }
+
+    public static void ShowBanner()
+    {
+        if (instance == null || !AdvertisingAllowed) return;
+        if (!instance.gameServerOnline)
+        {
+            instance.bannerRequested = true;
+            instance.bannerDiagnosticStatus = "Game server is offline; banner hidden.";
+            MGAdsSdk.HideBanner();
+            return;
+        }
+        if (!MGAdsSdk.IsInitialized)
+        {
+            instance.bannerRequested = true;
+            instance.Initialize();
+            return;
+        }
+        instance.ShowBannerInternal();
+    }
+
+    public static void HideBanner()
+    {
+        if (instance == null) return;
+        instance.bannerRequested = false;
+        instance.bannerDiagnosticStatus = "Banner hidden.";
+        MGAdsSdk.HideBanner();
+    }
+
+    private void ShowBannerInternal()
+    {
+        if (!AdvertisingAllowed || !gameServerOnline || !MGAdsSdk.IsInitialized) return;
+        if (!HasBannerAdUnit)
+        {
+            bannerDiagnosticStatus = "Banner ad unit is missing.";
+            return;
+        }
+        bannerDiagnosticStatus = $"Loading banner (auto-refresh {BannerRefreshSeconds}s).";
+        MGAdsSdk.ShowBanner(
+            anchor: BannerAnchor.Bottom,
+            heightDp: 90f,
+            autoRefresh: true,
+            refreshIntervalSeconds: BannerRefreshSeconds,
+            onLoaded: _ => bannerDiagnosticStatus = $"Banner showing (auto-refresh {BannerRefreshSeconds}s).",
+            onFailed: err => bannerDiagnosticStatus = err == null ? "Banner load failed." : $"Banner failed: {err.Code} (HTTP {err.HttpStatusCode}).",
+            onClicked: () => bannerDiagnosticStatus = "Banner clicked.");
     }
 
     public static void PreloadInterstitial()
     {
         if (instance == null || !AdvertisingAllowed) return;
-        if (!instance.ready)
+        if (!instance.gameServerOnline)
+        {
+            instance.preloadWhenReady = true;
+            instance.diagnosticStatus = "Game server is offline; ads paused.";
+            return;
+        }
+        if (!MGAdsSdk.IsInitialized)
         {
             instance.preloadWhenReady = true;
             instance.Initialize();
             return;
         }
-        instance.Preload();
-    }
-
-    private void Preload()
-    {
-        if (!AdvertisingAllowed || !ready || loading || rewardLoading || showing || interstitial != null || settings == null) return;
-        if (string.IsNullOrWhiteSpace(settings.interstitialAdUnitId)) { diagnosticStatus = "Interstitial ad unit is missing."; return; }
-        loading = true;
-        diagnosticStatus = "Loading interstitial ad.";
-        int requestGeneration = ++generation;
-        InterstitialAd.Load(settings.interstitialAdUnitId.Trim(), new AdRequest(), (ad, error) =>
+        instance.diagnosticStatus = "Loading interstitial ad.";
+        MGAdsSdk.PreloadInterstitial((ready, error) =>
         {
-            if (this == null || requestGeneration != generation)
-            {
-                ad?.Destroy();
-                return;
-            }
-            loading = false;
-            if (error != null)
-            {
-                diagnosticStatus = $"Interstitial load failed: {error.Code} (HTTP {error.HttpStatusCode}).";
-                Debug.LogWarning($"mGAds interstitial load failed: {error.Code}, HTTP {error.HttpStatusCode}, request {error.RequestId}");
-                return;
-            }
-            interstitial = ad;
-            diagnosticStatus = ad == null ? "Interstitial load returned no ad." : "Interstitial ad is ready.";
-            loadedAt = Time.realtimeSinceStartup;
+            if (instance == null) return;
+            instance.diagnosticStatus = ready
+                ? "Interstitial ad is ready."
+                : error == null ? "Interstitial unavailable." : $"Interstitial load failed: {error.Code} (HTTP {error.HttpStatusCode}).";
         });
     }
 
     public static void ShowInterstitialThen(Action continueAction)
     {
-        if (instance == null) { continueAction?.Invoke(); return; }
-        instance.ShowThen(continueAction);
-    }
-
-    private void ShowThen(Action continueAction)
-    {
-        if (showing || rewardLoading) return;
-        // A load completing after navigation must not show on a later song.
-        generation++;
-        loading = false;
-        var ad = interstitial;
-        interstitial = null;
-        if (ad == null) { continueAction?.Invoke(); return; }
-        if (!AdvertisingAllowed) { ad.Destroy(); continueAction?.Invoke(); return; }
-        if (Time.realtimeSinceStartup - loadedAt >= 290f)
+        if (instance == null || !AdvertisingAllowed || !instance.gameServerOnline)
         {
-            ad.Destroy();
             continueAction?.Invoke();
             return;
         }
-        showing = true;
-        bool finished = false;
-        void Finish()
-        {
-            if (finished) return;
-            finished = true;
-            showing = false;
-            diagnosticStatus = "Interstitial closed.";
-            ad.Destroy();
-            continueAction?.Invoke();
-        }
-        ad.OnAdFullScreenContentClosed += Finish;
-        ad.OnAdFullScreenContentOpened += () => diagnosticStatus = "Interstitial is showing.";
-        ad.OnAdFullScreenContentFailed += error =>
-        {
-            Debug.LogWarning($"mGAds interstitial playback failed: {error.Code}, request {error.RequestId}");
-            Finish();
-        };
-        try { ad.Show(); }
-        catch (Exception e) { Debug.LogWarning("mGAds could not show an interstitial: " + e.Message); Finish(); }
+        MGAdsSdk.ShowInterstitial(
+            onFinished: () =>
+            {
+                if (instance != null) instance.diagnosticStatus = "Interstitial closed.";
+                continueAction?.Invoke();
+            },
+            onOpened: () => { if (instance != null) instance.diagnosticStatus = "Interstitial is showing."; },
+            onFailed: err => Debug.LogWarning($"mGAds interstitial playback failed: {err}"));
     }
 
-    // customData must come from a prepared server-owned attempt. This only displays an ad:
-    // the callback tells the caller to query the game server; it never grants a reward.
     public static void ShowRewarded(string appId, string adUnitId, string customData, Action<RewardedDisplayResult> finished)
     {
-        if (instance == null) { finished?.Invoke(RewardedDisplayResult.Unavailable); return; }
-        instance.LoadRewarded(appId, adUnitId, customData, (result, _) => finished?.Invoke(result), false, null);
+        ShowRewardedWithReceipt(appId, adUnitId, customData, (result, _) => finished?.Invoke(result));
     }
 
-    // The receipt is untrusted client input until the game server verifies it.
-    public static void ShowRewardedWithReceipt(string appId, string adUnitId, string customData, Action<RewardedDisplayResult, string> finished, Action<string> receiptAvailable = null)
+    public static void ShowRewardedWithReceipt(
+        string appId, string adUnitId, string customData,
+        Action<RewardedDisplayResult, string> finished, Action<string> receiptAvailable = null)
     {
         if (instance == null) { finished?.Invoke(RewardedDisplayResult.Unavailable, null); return; }
-        instance.LoadRewarded(appId, adUnitId, customData, finished, false, receiptAvailable);
+        instance.RunRewarded(appId, adUnitId, customData, finished, false, receiptAvailable);
     }
 
-    // Developer-only sandbox test; no player binding is sent and no game reward is granted.
     public static void ShowSandboxRewardedTest(Action<RewardedDisplayResult> finished)
     {
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
-        if (instance == null || instance.settings == null) { finished?.Invoke(RewardedDisplayResult.Unavailable); return; }
-        instance.LoadRewarded(instance.verifiedAppId, instance.settings.rewardedAdUnitId, null, (result, _) => finished?.Invoke(result), true, null);
+        if (instance == null) { finished?.Invoke(RewardedDisplayResult.Unavailable); return; }
+        instance.RunRewarded(VerifiedAppId, ConfiguredRewardedAdUnitId, null, (result, _) => finished?.Invoke(result), true, null);
 #else
         finished?.Invoke(RewardedDisplayResult.Unavailable);
 #endif
     }
 
-    private void LoadRewarded(string appId, string adUnitId, string customData, Action<RewardedDisplayResult, string> finished, bool diagnosticOnly, Action<string> receiptAvailable)
+    private void RunRewarded(
+        string appId, string adUnitId, string customData,
+        Action<RewardedDisplayResult, string> finished, bool diagnosticOnly, Action<string> receiptAvailable)
     {
-        if (!AdvertisingAllowed || !ready || showing || rewardLoading || string.IsNullOrWhiteSpace(appId) ||
-            string.IsNullOrWhiteSpace(adUnitId) || (!diagnosticOnly && string.IsNullOrWhiteSpace(customData)))
-        { diagnosticStatus = "Rewarded ad is unavailable or not configured."; finished?.Invoke(RewardedDisplayResult.Unavailable, null); return; }
-        generation++;
-        loading = false;
-        interstitial?.Destroy();
-        interstitial = null;
-        int requestGeneration = generation;
-        rewardLoading = true;
-        earnedReceipt = null;
-        diagnosticStatus = "Loading rewarded ad.";
-        rewardFinished = finished;
-        var request = new AdRequest { AppId = appId, RewardVerificationCustomData = customData };
-        try
+        lastRewardedFailure = AdFailureReason.None;
+        lastRewardedError = null;
+        if (!AdvertisingAllowed)
         {
-            RewardedAd.Load(adUnitId, request, (ad, error) =>
-            {
-                if (this == null || requestGeneration != generation || !rewardLoading)
-                { ad?.Destroy(); return; }
-                rewardLoading = false;
-                if (error != null || ad == null || !AdvertisingAllowed)
-                {
-                    if (error != null) diagnosticStatus = $"Rewarded load failed: {error.Code} (HTTP {error.HttpStatusCode}).";
-                    else diagnosticStatus = "Rewarded ad is unavailable.";
-                    ad?.Destroy(); FinishRewarded(RewardedDisplayResult.Unavailable); return;
-                }
-                rewarded = ad;
-                showing = true;
-                bool playbackCompleted = false;
-                ad.OnAdFullScreenContentOpened += () => diagnosticStatus = "Rewarded ad is showing.";
-                ad.OnUserEarnedReward += reward =>
-                {
-                    playbackCompleted = true; earnedReceipt = reward?.Receipt;
-                    if (!string.IsNullOrEmpty(earnedReceipt)) receiptAvailable?.Invoke(earnedReceipt);
-                };
-                ad.OnAdFullScreenContentClosed += () => FinishRewarded(playbackCompleted ? RewardedDisplayResult.VerificationPending : RewardedDisplayResult.Closed);
-                ad.OnAdFullScreenContentFailed += _ => FinishRewarded(RewardedDisplayResult.Unavailable);
-                try { ad.Show(null); }
-                catch (Exception) { FinishRewarded(RewardedDisplayResult.Unavailable); }
-            });
+            lastRewardedFailure = AdFailureReason.AdvertisingNotAllowed;
+            diagnosticStatus = DescribeFailure(lastRewardedFailure);
+            finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+            return;
         }
-        catch (Exception) { FinishRewarded(RewardedDisplayResult.Unavailable); }
+        if (!MGAdsSdk.IsInitialized)
+        {
+            if (!initializing) Initialize();
+            lastRewardedFailure = !initializing && !string.IsNullOrEmpty(MGAdsSdk.LastConfigError)
+                ? AdFailureReason.NotConfigured
+                : AdFailureReason.SdkNotReady;
+            diagnosticStatus = DescribeFailure(lastRewardedFailure);
+            finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+            return;
+        }
+        if (!diagnosticOnly && string.IsNullOrWhiteSpace(customData))
+        {
+            lastRewardedFailure = AdFailureReason.NotConfigured;
+            diagnosticStatus = "Rewarded attempt data is missing.";
+            finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+            return;
+        }
+
+        string earnedReceipt = null;
+        diagnosticStatus = "Loading rewarded ad.";
+        MGAdsSdk.ShowRewarded(
+            customData: customData,
+            onEarned: reward =>
+            {
+                earnedReceipt = reward?.Receipt;
+                if (!string.IsNullOrEmpty(earnedReceipt)) receiptAvailable?.Invoke(earnedReceipt);
+            },
+            onFinished: (earned, error) =>
+            {
+                if (this == null) return;
+                if (earned)
+                {
+                    diagnosticStatus = "Rewarded playback completed; server verification is required.";
+                    finished?.Invoke(RewardedDisplayResult.VerificationPending, earnedReceipt);
+                }
+                else if (error != null)
+                {
+                    lastRewardedError = error;
+                    lastRewardedFailure = MapError(error);
+                    diagnosticStatus = $"Rewarded failed: {error.Code} (HTTP {error.HttpStatusCode}) {error.Message}";
+                    finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+                }
+                else
+                {
+                    diagnosticStatus = "Rewarded ad closed without a verified game reward.";
+                    finished?.Invoke(RewardedDisplayResult.Closed, null);
+                }
+            },
+            onOpened: () => { if (this != null) diagnosticStatus = "Rewarded ad is showing."; },
+            appIdOverride: appId,
+            adUnitIdOverride: adUnitId);
     }
 
-    private void FinishRewarded(RewardedDisplayResult result)
+    private static AdFailureReason MapError(LoadAdError error)
     {
-        var callback = rewardFinished;
-        if (callback == null && !rewardLoading && rewarded == null) return;
-        rewardFinished = null;
-        rewardLoading = false;
-        showing = false;
-        if (result == RewardedDisplayResult.VerificationPending) diagnosticStatus = "Rewarded playback completed; server verification is required.";
-        else if (result == RewardedDisplayResult.Closed) diagnosticStatus = "Rewarded ad closed without a verified game reward.";
-        else if (diagnosticStatus == "Loading rewarded ad." || diagnosticStatus == "Rewarded ad is showing.") diagnosticStatus = "Rewarded ad is unavailable.";
-        var ad = rewarded;
-        var receipt = earnedReceipt;
-        earnedReceipt = null;
-        rewarded = null;
-        ad?.Destroy();
-        callback?.Invoke(result, receipt);
+        if (error == null) return AdFailureReason.LoadFailed;
+        if (error.Code == AdErrorCode.NoFill) return AdFailureReason.NoFill;
+        if (error.Code == AdErrorCode.FormatMismatch) return AdFailureReason.FormatMismatch;
+        if (error.Code == AdErrorCode.NetworkError || error.Code == AdErrorCode.Timeout) return AdFailureReason.NetworkError;
+        if (error.Code == AdErrorCode.PlaybackAborted) return AdFailureReason.PlaybackAborted;
+        if (error.IsVerificationRejected) return AdFailureReason.VerificationRejected;
+        return AdFailureReason.LoadFailed;
     }
 
     private void OnDestroy()
     {
-        generation++;
-        interstitial?.Destroy();
-        FinishRewarded(RewardedDisplayResult.Unavailable);
-        if (instance == this) instance = null;
+        SceneManager.sceneLoaded -= HandleSceneLoaded;
+        if (subscribedLocalClient != null)
+        {
+            subscribedLocalClient.StateChanged -= HandleLocalServerStateChanged;
+            subscribedLocalClient = null;
+        }
+        if (hostedHealthRoutine != null)
+        {
+            StopCoroutine(hostedHealthRoutine);
+            hostedHealthRoutine = null;
+        }
+        if (instance == this)
+        {
+            MGAdsSdk.ResetManagedAds();
+            instance = null;
+        }
     }
 }
