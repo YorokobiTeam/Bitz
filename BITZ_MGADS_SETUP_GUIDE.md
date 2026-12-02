@@ -34,13 +34,11 @@ A quick setup guide for teammates to run **Bitz (Unity)** with **Bitz-Server (.N
 
 ### 2.2 Create `Assets/Resources/MGAdsConfig.json`
 1. Copy `Assets/Resources/MGAdsConfig.example.json` to `Assets/Resources/MGAdsConfig.json` (git-ignored).
-2. Set `"environment"` to `"sandbox"` or `"production"`, fill the matching SDK key (`sandboxSdkKey` or `productionSdkKey` — both are optional; leaving the unused one empty is fine), and fill all **3 distinct** ad unit UUIDs:
+2. Fill in `sdkKey` (`am_test_...` for sandbox or `am_live_...` for production — the SDK automatically detects the environment from the key prefix) and all **3 distinct** ad unit UUIDs:
 
 ```json
 {
-  "environment": "sandbox",
-  "sandboxSdkKey": "",
-  "productionSdkKey": "",
+  "sdkKey": "",
   "bannerAdUnitId": "",
   "interstitialAdUnitId": "",
   "rewardedAdUnitId": "",
@@ -49,11 +47,11 @@ A quick setup guide for teammates to run **Bitz (Unity)** with **Bitz-Server (.N
 }
 ```
 
-- Set `"environment": "sandbox"` with `"sandboxSdkKey": "am_test_..."` for sandbox/testing, or `"environment": "production"` with `"productionSdkKey": "am_live_..."` for live traffic. You can fill both keys and switch just by changing `"environment"`.
-- If the active environment's key is blank or wrong, the game still compiles and runs normally — ads simply stay disabled and report the reason in the status/diagnostics UI.
+- Switch between sandbox and production simply by swapping `sdkKey` between your `am_test_...` and `am_live_...` key (along with matching ad unit IDs for that app).
+- If `sdkKey` is blank or malformed, the game still compiles and runs normally — ads simply stay disabled and report the reason in the status/diagnostics UI.
 - Leave `"baseUrl": ""` to use the default gateway (`https://api.mgads.maik.io.vn`), or set a custom HTTPS gateway URL if testing another deployment.
 - Keep `"editorMock": false` for real ads (set `true` only if you want offline Editor mock overlays with no network calls).
-- Each format must have its **own** matching ad unit UUID belonging to the **same app** as the active SDK key; reusing a banner slot for interstitial/rewarded will fail format validation.
+- Each format must have its **own** matching ad unit UUID belonging to the **same app** as the SDK key; reusing a banner slot for interstitial/rewarded will fail format validation.
 
 ### 2.3 Optional: Configure `Bitz-Server` URL (`Assets/Resources/BitzLocalServerConfig.json`)
 - **Local PC testing (Editor / Development Build):** You can skip this file — Unity automatically connects to `http://127.0.0.1:5030`.

@@ -1,7 +1,5 @@
 {
-  "environment": "sandbox",
-  "sandboxSdkKey": "",
-  "productionSdkKey": "",
+  "sdkKey": "",
   "bannerAdUnitId": "",
   "interstitialAdUnitId": "",
   "rewardedAdUnitId": "",

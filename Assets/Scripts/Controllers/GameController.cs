@@ -30,22 +30,16 @@ public class GameController : MonoBehaviour
         health.Revived += HandleRevive;
         rewardGateway = BitzMagicRewardGateway.CreateIfConfigured();
         IBitzRewardGateway activeGateway = null;
-        if (rewardGateway != null && !string.IsNullOrWhiteSpace(rewardGateway.CurrentPlayerId))
+        if (rewardGateway != null)
         {
             activeGateway = rewardGateway;
         }
-        else
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+        else if (BitzLocalServerClient.Shared != null)
         {
-            if (rewardGateway != null)
-            {
-                rewardGateway.Dispose();
-                rewardGateway = null;
-            }
-            if (BitzLocalServerClient.Shared != null)
-            {
-                activeGateway = new BitzDemoRewardGateway(BitzLocalServerClient.Shared);
-            }
+            activeGateway = new BitzDemoRewardGateway(BitzLocalServerClient.Shared);
         }
+#endif
         if (activeGateway != null)
         {
             var provider = gameObject.AddComponent<BitzRewardedReviveProvider>();
