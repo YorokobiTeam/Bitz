@@ -17,11 +17,13 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
         GUILayout.BeginArea(new Rect(12, 434, 430, 410), GUI.skin.box);
         GUILayout.Label($"mGAds diagnostics ({BitzAds.ActiveEnvironmentLabel})");
         GUILayout.Label("SDK: " + BitzAds.DiagnosticStatus);
-        GUILayout.Label("Banner: " + BitzAds.BannerDiagnosticStatus);
-        if (!BitzAds.AdvertisingAllowed && GUILayout.Button("Allow ads")) BitzAds.SetAdvertisingAllowed(true);
-        GUI.enabled = BitzAds.AdvertisingAllowed && BitzAds.HasBannerAdUnit;
+        var nextRefresh = BitzAds.BannerNextRefreshSecondsRemaining;
+        var refreshNote = nextRefresh >= 0f ? $" (next in {nextRefresh:0.0}s / {BitzAds.BannerRefreshIntervalSeconds:0}s)" : "";
+        GUILayout.Label("Banner: " + BitzAds.BannerDiagnosticStatus + refreshNote);
+        GUI.enabled = BitzAds.HasBannerAdUnit;
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Show banner")) BitzAds.ShowBanner();
+        if (GUILayout.Button("Refresh banner")) BitzAds.RefreshBannerNow();
         if (GUILayout.Button("Hide banner")) BitzAds.HideBanner();
         GUILayout.EndHorizontal();
         GUI.enabled = BitzAds.AdvertisingAllowed && !BitzAds.IsShowing;
