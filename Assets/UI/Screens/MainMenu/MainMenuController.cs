@@ -32,6 +32,24 @@ public class MainMenuController : MonoBehaviour
     private bool importingMap;
     private List<MapMetadataObject> mapMetadataObjects;
 
+    // Account Switcher stripe UI
+    private VisualElement accountBackdrop;
+    private Button accountStripeHeader;
+    private Label accountActiveName;
+    private Label accountLivesBadge;
+    private Label accountChevron;
+    private VisualElement accountMeterFill;
+    private VisualElement accountDropdown;
+    private ScrollView accountOptionList;
+    private VisualElement addAccountRow;
+    private TextField newAccountInput;
+    private Button confirmAddAccountBtn;
+    private Button addAccountToggleBtn;
+    private Button newGuestBtn;
+    private bool accountDropdownOpen;
+    private BitzMagicRewardGateway accountLivesGateway;
+    private int accountLivesRequestId;
+
 
     public AudioImporter audioImporter;
     [SerializeField] AudioClip navigateSfx;
@@ -69,6 +87,8 @@ public class MainMenuController : MonoBehaviour
 
         this.openFileButton = menuPanelRoot.Q<Button>("OpenMap");
         openFileButton.clicked += OpenFileButton_clicked;
+
+        InitializeAccountSwitcher();
 
         ui.rootVisualElement.RegisterCallback<NavigationMoveEvent>(HandleNavigation);
         this.audioImporter = FileUtils.EnsurePlatformAudioImporter(this, this.audioImporter);
@@ -164,6 +184,7 @@ public class MainMenuController : MonoBehaviour
 
     private async void HandleNavigation(NavigationMoveEvent e)
     {
+        if (accountDropdownOpen) return;
         bool shouldPlaySound = false;
 
         switch (e.direction)
@@ -261,6 +282,251 @@ public class MainMenuController : MonoBehaviour
 
 
 
+
+    private void OnDestroy()
+    {
+        BitzDemoAccount.AccountChanged -= HandleAccountChanged;
+        accountLivesGateway?.Dispose();
+        accountLivesGateway = null;
+    }
+
+    private void InitializeAccountSwitcher()
+    {
+        if (ui == null || ui.rootVisualElement == null) return;
+        var docRoot = ui.rootVisualElement;
+
+        accountBackdrop = docRoot.Q<VisualElement>("AccountBackdrop");
+        accountStripeHeader = docRoot.Q<Button>("AccountStripeHeader");
+        accountActiveName = docRoot.Q<Label>("AccountActiveName");
+        accountLivesBadge = docRoot.Q<Label>("AccountLivesBadge");
+        accountChevron = docRoot.Q<Label>("AccountChevron");
+        accountMeterFill = docRoot.Q<VisualElement>("AccountStripeMeterFill");
+        accountDropdown = docRoot.Q<VisualElement>("AccountDropdown");
+        accountOptionList = docRoot.Q<ScrollView>("AccountOptionList");
+        addAccountRow = docRoot.Q<VisualElement>("AddAccountRow");
+        newAccountInput = docRoot.Q<TextField>("NewAccountInput");
+        confirmAddAccountBtn = docRoot.Q<Button>("ConfirmAddAccountBtn");
+        addAccountToggleBtn = docRoot.Q<Button>("AddAccountToggleBtn");
+        newGuestBtn = docRoot.Q<Button>("NewGuestBtn");
+
+        if (accountStripeHeader == null) return;
+
+        accountStripeHeader.clicked += ToggleAccountDropdown;
+        if (accountBackdrop != null)
+        {
+            accountBackdrop.RegisterCallback<PointerDownEvent>(_ => SetAccountDropdownOpen(false));
+        }
+        if (addAccountToggleBtn != null)
+        {
+            addAccountToggleBtn.clicked += ToggleAddAccountRow;
+        }
+        if (confirmAddAccountBtn != null)
+        {
+            confirmAddAccountBtn.clicked += SubmitNewAccount;
+        }
+        if (newAccountInput != null)
+        {
+            newAccountInput.RegisterCallback<KeyDownEvent>(evt =>
+            {
+                if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                {
+                    SubmitNewAccount();
+                    evt.StopPropagation();
+                }
+                else if (evt.keyCode == KeyCode.Escape)
+                {
+                    SetAccountDropdownOpen(false);
+                    evt.StopPropagation();
+                }
+            });
+        }
+        if (newGuestBtn != null)
+        {
+            newGuestBtn.clicked += () =>
+            {
+                PlayUiSfx();
+                BitzDemoAccount.SwitchToNewGuest();
+                SetAccountDropdownOpen(false);
+            };
+        }
+
+        BitzDemoAccount.AccountChanged += HandleAccountChanged;
+        accountLivesGateway = BitzMagicRewardGateway.CreateIfConfigured();
+
+        RefreshAccountHeaderAndList();
+        RefreshAccountLivesAsync();
+    }
+
+    private void HandleAccountChanged(string _)
+    {
+        if (this == null) return;
+        RefreshAccountHeaderAndList();
+        RefreshAccountLivesAsync();
+    }
+
+    private void ToggleAccountDropdown()
+    {
+        PlayUiSfx();
+        SetAccountDropdownOpen(!accountDropdownOpen);
+    }
+
+    private void SetAccountDropdownOpen(bool open)
+    {
+        accountDropdownOpen = open;
+        if (accountDropdown != null)
+        {
+            if (open)
+            {
+                RefreshAccountHeaderAndList();
+                accountDropdown.RemoveFromClassList("account-dropdown-closed");
+            }
+            else
+            {
+                accountDropdown.AddToClassList("account-dropdown-closed");
+                addAccountRow?.AddToClassList("account-hidden");
+            }
+        }
+        if (accountBackdrop != null)
+        {
+            if (open) accountBackdrop.RemoveFromClassList("account-hidden");
+            else accountBackdrop.AddToClassList("account-hidden");
+        }
+        if (accountChevron != null)
+        {
+            accountChevron.text = open ? "^" : "v";
+        }
+    }
+
+    private void ToggleAddAccountRow()
+    {
+        if (addAccountRow == null) return;
+        PlayUiSfx();
+        var isHidden = addAccountRow.ClassListContains("account-hidden");
+        if (isHidden)
+        {
+            addAccountRow.RemoveFromClassList("account-hidden");
+            if (newAccountInput != null)
+            {
+                newAccountInput.value = "";
+                newAccountInput.Focus();
+            }
+        }
+        else
+        {
+            addAccountRow.AddToClassList("account-hidden");
+        }
+    }
+
+    private void SubmitNewAccount()
+    {
+        if (newAccountInput == null) return;
+        var raw = newAccountInput.value;
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        PlayUiSfx();
+        if (BitzDemoAccount.AddAndSwitchAccount(raw))
+        {
+            newAccountInput.value = "";
+            addAccountRow?.AddToClassList("account-hidden");
+            SetAccountDropdownOpen(false);
+        }
+    }
+
+    private void RefreshAccountHeaderAndList()
+    {
+        if (accountActiveName != null)
+            accountActiveName.text = BitzDemoAccount.ActiveDisplayName;
+
+        if (accountOptionList == null) return;
+        accountOptionList.Clear();
+
+        var active = BitzDemoAccount.ActiveAccountName;
+        var accounts = BitzDemoAccount.SavedAccounts;
+        for (var i = 0; i < accounts.Count; i++)
+        {
+            var accountId = accounts[i];
+            var isCurrent = string.Equals(accountId, active, StringComparison.OrdinalIgnoreCase);
+
+            var row = new Button
+            {
+                focusable = false
+            };
+            row.AddToClassList("account-option-row");
+            if (isCurrent) row.AddToClassList("account-option-row-active");
+
+            var nameLabel = new Label(BitzDemoAccount.FormatDisplayName(accountId));
+            nameLabel.AddToClassList("account-option-name");
+
+            var tagLabel = new Label(isCurrent ? "ACTIVE" : "SWITCH");
+            tagLabel.AddToClassList("account-option-tag");
+            if (isCurrent) tagLabel.AddToClassList("account-option-tag-active");
+
+            row.Add(nameLabel);
+            row.Add(tagLabel);
+
+            row.clicked += () =>
+            {
+                PlayUiSfx();
+                BitzDemoAccount.SwitchAccount(accountId);
+                SetAccountDropdownOpen(false);
+            };
+            accountOptionList.Add(row);
+        }
+    }
+
+    private async void RefreshAccountLivesAsync()
+    {
+        if (accountLivesBadge == null) return;
+        var reqId = ++accountLivesRequestId;
+        accountLivesBadge.text = "LIVES ...";
+
+        if (accountLivesGateway == null)
+        {
+            accountLivesGateway = BitzMagicRewardGateway.CreateIfConfigured();
+        }
+        if (accountLivesGateway == null)
+        {
+            accountLivesBadge.text = "LIVES --";
+            SetMeterFill(1f);
+            return;
+        }
+
+        try
+        {
+            var reply = await accountLivesGateway.GetLivesAsync();
+            if (this == null || reqId != accountLivesRequestId) return;
+            if (reply?.Code == "Ok" && reply.Lives.HasValue)
+            {
+                var lives = reply.Lives.Value;
+                accountLivesBadge.text = $"LIVES {lives}";
+                SetMeterFill(Mathf.Clamp01(lives / 3f));
+            }
+            else
+            {
+                accountLivesBadge.text = "LIVES --";
+                SetMeterFill(0.15f);
+            }
+        }
+        catch (Exception)
+        {
+            if (this == null || reqId != accountLivesRequestId) return;
+            accountLivesBadge.text = "LIVES --";
+            SetMeterFill(0.15f);
+        }
+    }
+
+    private void SetMeterFill(float ratio)
+    {
+        if (accountMeterFill == null) return;
+        accountMeterFill.style.width = Length.Percent(Mathf.Clamp01(ratio) * 100f);
+    }
+
+    private void PlayUiSfx()
+    {
+        if (sound != null && navigateSfx != null)
+        {
+            sound.PlaySfx(navigateSfx);
+        }
+    }
 
     enum InteractionSrc
     {

@@ -6,8 +6,8 @@ using UnityEngine.SceneManagement;
 using UnityEngine.UI;
 using Yorokobi.mGAds.Api;
 
-// Thin Bitz-specific ad adapter: scene banner rules, player consent toggle, game-server online gate, and revive UI bindings.
-// Config loading, key/env validation, banner overlay + auto-refresh, expiry, and playback safety live in com.yorokobi.mgads-sdk.
+// Bitz-specific ad adapter: scene banner rules, direct public SDK requests with active player UserId,
+// all-format click & telemetry hooks, game-server online gate, and revive UI bindings.
 public sealed class BitzAds : MonoBehaviour
 {
     public enum RewardedDisplayResult { Unavailable, Closed, VerificationPending }
@@ -40,11 +40,11 @@ public sealed class BitzAds : MonoBehaviour
     private const float BannerInitialRetrySeconds = 3f;
     private const float BannerReferenceWidth = 2560f;
     private const float BannerReferenceHeight = 1440f;
-    private const float BannerMinHeightPercentOf2K = 0.15f;     // Wide strips (728x90, 320x50): 15% of 2K (216px tall @ 2K)
-    private const float BannerMaxHeightPercentOf2K = 0.24f;     // Compact/box banners (300x250, 320x100): up to 24% of 2K (346px tall @ 2K)
-    private const float BannerPreferredWidthPercent = 0.40f;    // Scales compact banners up cleanly toward 40% screen width
-    private const float BannerMaxWidthPercentOfScreen = 0.60f;  // Cap at 60% of canvas width while preserving exact aspect ratio
-    private const float BannerBottomMarginPercentOf2K = 0.018f; // ~26px bottom margin @ 2K
+    private const float BannerMinHeightPercentOf2K = 0.15f;
+    private const float BannerMaxHeightPercentOf2K = 0.24f;
+    private const float BannerPreferredWidthPercent = 0.40f;
+    private const float BannerMaxWidthPercentOfScreen = 0.60f;
+    private const float BannerBottomMarginPercentOf2K = 0.018f;
     private const float DefaultBannerAspect = 320f / 50f;
     private const float HostedHealthProbeIntervalSeconds = 15f;
 
@@ -52,28 +52,45 @@ public sealed class BitzAds : MonoBehaviour
     private bool preloadWhenReady;
     private bool bannerRequested;
     private bool bannerRefreshInFlight;
+    private bool bannerLoaded;
     private bool gameServerOnline;
     private string hostedHealthUrl;
     private Coroutine hostedHealthRoutine;
     private Coroutine bannerRefreshRoutine;
+
     private BannerAdView activeBanner;
     private AdResponse currentBannerAd;
     private float nextBannerRefreshTime;
     private int lastScreenWidth;
     private int lastScreenHeight;
+
+    private InterstitialAd readyInterstitial;
+    private InterstitialAd activeInterstitial;
+    private Action activeInterstitialContinue;
+    private bool interstitialLoading;
+    private int interstitialGeneration;
+
+    private RewardedAd activeRewarded;
+    private Action activeRewardedCancel;
+    private bool rewardedLoading;
+    private int rewardedGeneration;
+
+    private bool isShowingFullScreenAd;
+
     private BitzLocalServerClient subscribedLocalClient;
     private string currentSceneName;
     private string diagnosticStatus = "Waiting for game server connection.";
     private string bannerDiagnosticStatus = "Waiting for game server connection.";
     private AdFailureReason lastRewardedFailure = AdFailureReason.None;
     private LoadAdError lastRewardedError;
+    private BitzAdDiagnosticsFormatter.FormattedAdIssue lastRewardedIssue;
 
-    public static bool IsShowing => MGAdsSdk.IsShowingFullScreenAd;
+    public static bool IsShowing => (instance != null && instance.isShowingFullScreenAd) || MGAdsSdk.IsShowingFullScreenAd;
     public static bool IsReady => MGAdsSdk.IsInitialized;
     public static bool IsInitializing => instance != null && instance.initializing;
     public static bool IsGameServerOnline => instance != null && instance.gameServerOnline;
-    public static bool HasInterstitial => IsGameServerOnline && MGAdsSdk.HasReadyInterstitial;
-    public static bool HasBannerLoaded => IsGameServerOnline && MGAdsSdk.IsBannerLoaded;
+    public static bool HasInterstitial => IsGameServerOnline && instance != null && instance.readyInterstitial != null && instance.readyInterstitial.CanShowAd();
+    public static bool HasBannerLoaded => IsGameServerOnline && instance != null && instance.bannerLoaded;
     public static bool HasBannerAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.BannerAdUnitId);
     public static bool HasInterstitialAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.InterstitialAdUnitId);
     public static bool HasRewardedAdUnit => !string.IsNullOrWhiteSpace(MGAdsSdk.LoadedSettings?.RewardedAdUnitId);
@@ -92,11 +109,22 @@ public sealed class BitzAds : MonoBehaviour
     internal static string VerifiedAppId => MGAdsSdk.VerifiedAppId;
     internal static string ConfiguredRewardedAdUnitId => MGAdsSdk.LoadedSettings?.RewardedAdUnitId;
 
+    private static AdRequest BuildAdRequest(string appIdOverride = null, string ssvUserId = null, string ssvCustomData = null)
+    {
+        return new AdRequest
+        {
+            AppId = !string.IsNullOrWhiteSpace(appIdOverride) ? appIdOverride.Trim() : MGAdsSdk.VerifiedAppId,
+            UserId = BitzDemoAccount.ActiveAdUserId,
+            RewardVerificationUserId = ssvUserId,
+            RewardVerificationCustomData = ssvCustomData
+        };
+    }
+
     public static AdFailureReason CheckRewardedAvailability()
     {
         if (instance == null) return AdFailureReason.NotConfigured;
         if (!AdvertisingAllowed) return AdFailureReason.AdvertisingNotAllowed;
-        if (MGAdsSdk.IsShowingFullScreenAd || MGAdsSdk.IsLoadingRewarded) return AdFailureReason.Busy;
+        if (IsShowing || instance.rewardedLoading) return AdFailureReason.Busy;
         if (!MGAdsSdk.IsInitialized)
         {
             if (!instance.initializing)
@@ -117,7 +145,7 @@ public sealed class BitzAds : MonoBehaviour
         switch (reason)
         {
             case AdFailureReason.AdvertisingNotAllowed:
-                return "Ads are disabled. Enable ads in Main Menu -> Ad Privacy.";
+                return "Ads are disabled.";
             case AdFailureReason.SdkNotReady:
                 if (instance != null && !instance.initializing && !string.IsNullOrEmpty(MGAdsSdk.LastConfigError))
                     return MGAdsSdk.LastConfigError;
@@ -129,6 +157,8 @@ public sealed class BitzAds : MonoBehaviour
             case AdFailureReason.Busy:
                 return "An ad is already loading or showing.";
             default:
+                if (instance?.lastRewardedIssue != null)
+                    return instance.lastRewardedIssue.ToPrettyDialogMessage();
                 return instance?.lastRewardedError != null
                     ? instance.lastRewardedError.DescribeForUser()
                     : "Revive is unavailable. Please try again later.";
@@ -169,6 +199,8 @@ public sealed class BitzAds : MonoBehaviour
 
     private void Start()
     {
+        BitzDemoAccount.AccountChanged += HandleAccountChanged;
+
         hostedHealthUrl = ResolveHostedHealthUrl();
         if (!string.IsNullOrEmpty(hostedHealthUrl))
         {
@@ -185,6 +217,26 @@ public sealed class BitzAds : MonoBehaviour
         else
         {
             SetGameServerOnline(false);
+        }
+    }
+
+    private void HandleAccountChanged(string newAccountName)
+    {
+        if (this == null) return;
+
+        // Discard any preloaded interstitial belonging to the previous player account.
+        interstitialGeneration++;
+        interstitialLoading = false;
+        if (readyInterstitial != null)
+        {
+            readyInterstitial.Destroy();
+            readyInterstitial = null;
+        }
+
+        if (gameServerOnline && MGAdsSdk.IsInitialized && IsMainMenuActive() && HasBannerAdUnit)
+        {
+            bannerRefreshInFlight = false;
+            RequestNextBanner("account-switch");
         }
     }
 
@@ -233,8 +285,7 @@ public sealed class BitzAds : MonoBehaviour
 
         if (!online)
         {
-            ClearBannerTracking();
-            MGAdsSdk.ResetManagedAds();
+            ResetAllAdsInternal();
             diagnosticStatus = "Game server is offline; ads paused.";
             bannerDiagnosticStatus = "Game server is offline; banner hidden.";
             return;
@@ -264,16 +315,11 @@ public sealed class BitzAds : MonoBehaviour
         if (IsMainMenuActive())
         {
             if (gameServerOnline) ShowBanner();
-            else
-            {
-                ClearBannerTracking();
-                MGAdsSdk.HideBanner();
-            }
+            else DestroyBannerOverlay();
         }
         else
         {
-            ClearBannerTracking();
-            MGAdsSdk.HideBanner();
+            DestroyBannerOverlay();
         }
     }
 
@@ -302,13 +348,20 @@ public sealed class BitzAds : MonoBehaviour
         initializing = false;
         if (!gameServerOnline)
         {
-            ClearBannerTracking();
-            MGAdsSdk.ResetManagedAds();
+            ResetAllAdsInternal();
             diagnosticStatus = "Game server is offline; ads paused.";
             bannerDiagnosticStatus = "Game server is offline; banner hidden.";
             return;
         }
         var ok = status != null && status.IsSuccess;
+        if (!ok)
+        {
+            Debug.LogWarning(
+                $"[BitzAds][ERROR] SDK Initialization failed — {status?.ErrorCode} (HTTP {status?.HttpStatus})\n" +
+                $"  ConfigErr : {(string.IsNullOrEmpty(MGAdsSdk.LastConfigError) ? "(none)" : MGAdsSdk.LastConfigError)}\n" +
+                $"  Env       : {ActiveEnvironmentLabel}\n" +
+                $"  NextCheck : Verify sdkKey & baseUrl in Resources/MGAdsConfig.json.");
+        }
         diagnosticStatus = !AdvertisingAllowed
             ? "Advertising is disabled."
             : ok
@@ -333,8 +386,7 @@ public sealed class BitzAds : MonoBehaviour
         {
             instance.bannerRequested = true;
             instance.bannerDiagnosticStatus = "Game server is offline; banner hidden.";
-            instance.ClearBannerTracking();
-            MGAdsSdk.HideBanner();
+            instance.DestroyBannerOverlay();
             return;
         }
         if (!MGAdsSdk.IsInitialized)
@@ -356,9 +408,8 @@ public sealed class BitzAds : MonoBehaviour
     {
         if (instance == null) return;
         instance.bannerRequested = false;
-        instance.ClearBannerTracking();
         instance.bannerDiagnosticStatus = "Banner hidden.";
-        MGAdsSdk.HideBanner();
+        instance.DestroyBannerOverlay();
     }
 
     private void ShowBannerInternal()
@@ -370,24 +421,25 @@ public sealed class BitzAds : MonoBehaviour
             return;
         }
 
-        // Reuse the active overlay so rotating creatives does not destroy/flicker the banner container.
         if (activeBanner != null)
         {
             RequestNextBanner("reload");
             return;
         }
 
+        var adUnitId = MGAdsSdk.LoadedSettings?.BannerAdUnitId;
+        if (string.IsNullOrWhiteSpace(adUnitId)) return;
+
         bannerRefreshInFlight = true;
+        bannerLoaded = false;
         nextBannerRefreshTime = 0f;
-        bannerDiagnosticStatus = $"Loading banner (rotates every {BannerRefreshSeconds:0}s).";
-        activeBanner = MGAdsSdk.ShowBanner(
+        bannerDiagnosticStatus = $"Loading banner for {BitzDemoAccount.ActiveDisplayName}...";
+
+        activeBanner = BannerAdView.CreateOverlay(
             anchor: BannerAnchor.Bottom,
             heightDp: BannerReferenceHeight * BannerMinHeightPercentOf2K,
             autoRefresh: false,
-            refreshIntervalSeconds: 30,
-            onLoaded: HandleBannerLoaded,
-            onFailed: HandleBannerFailed,
-            onClicked: HandleBannerClicked);
+            refreshIntervalSeconds: 30);
 
         if (activeBanner == null)
         {
@@ -395,8 +447,24 @@ public sealed class BitzAds : MonoBehaviour
             return;
         }
 
+        activeBanner.OnAdLoaded += HandleBannerLoaded;
+        activeBanner.OnAdFailedToLoad += HandleBannerFailed;
+        activeBanner.OnAdClicked += HandleBannerClicked;
+
         ApplyBannerResponsiveLayout(activeBanner, currentBannerAd, out _, out _);
         StartBannerRefreshLoop();
+
+        try
+        {
+            activeBanner.Load(adUnitId, BuildAdRequest());
+        }
+        catch (Exception ex)
+        {
+            bannerRefreshInFlight = false;
+            nextBannerRefreshTime = Time.unscaledTime + BannerInitialRetrySeconds;
+            bannerDiagnosticStatus = $"Banner load failed: {ex.Message}";
+            Debug.LogWarning($"[BitzAds] Banner load failed: {ex.Message}");
+        }
     }
 
     private void RequestNextBanner(string trigger)
@@ -414,10 +482,10 @@ public sealed class BitzAds : MonoBehaviour
 
         bannerRefreshInFlight = true;
         nextBannerRefreshTime = 0f;
-        bannerDiagnosticStatus = $"Refreshing banner ({trigger})...";
+        bannerDiagnosticStatus = $"Refreshing banner ({trigger} / {BitzDemoAccount.ActiveDisplayName})...";
         try
         {
-            activeBanner.Load(adUnitId, new AdRequest());
+            activeBanner.Load(adUnitId, BuildAdRequest());
         }
         catch (Exception ex)
         {
@@ -432,9 +500,11 @@ public sealed class BitzAds : MonoBehaviour
     {
         if (this == null) return;
         bannerRefreshInFlight = false;
+        bannerLoaded = true;
         currentBannerAd = response;
         nextBannerRefreshTime = Time.unscaledTime + BannerRefreshSeconds;
 
+        BitzDemoTelemetryStore.RecordBannerLoaded(response);
         ApplyBannerResponsiveLayout(activeBanner, response, out var renderedSize, out var nativeSize);
 
         var title = string.IsNullOrWhiteSpace(response?.Title) ? "Banner" : response.Title.Trim();
@@ -446,7 +516,12 @@ public sealed class BitzAds : MonoBehaviour
         var renderLabel = $"{Mathf.RoundToInt(renderedSize.x)}x{Mathf.RoundToInt(renderedSize.y)}";
 
         bannerDiagnosticStatus = $"Showing \"{title}\" ({nativeLabel} -> {renderLabel} @ 2K, rotates every {BannerRefreshSeconds:0}s).";
-        Debug.Log($"[BitzAds] Banner loaded: \"{title}\" creative={creativeShort} campaign={campaignShort} native={nativeLabel} render={renderLabel}@2K nextRefresh={BannerRefreshSeconds:0}s");
+        BitzAdDiagnosticsFormatter.LogStructuredSuccess(
+            "BANNER",
+            $"\"{title}\" {nativeLabel}->{renderLabel}@2K",
+            response?.RequestId,
+            response?.CampaignId,
+            MGAdsSdk.LoadedSettings?.BannerAdUnitId);
 
         if (bannerRefreshRoutine == null && activeBanner != null)
         {
@@ -458,21 +533,31 @@ public sealed class BitzAds : MonoBehaviour
     {
         if (this == null) return;
         bannerRefreshInFlight = false;
+        var issue = BitzDemoTelemetryStore.RecordError(
+            "BANNER",
+            error,
+            MGAdsSdk.LoadedSettings?.BannerAdUnitId,
+            VerifiedAppId);
+
         var retryDelay = currentBannerAd == null ? BannerInitialRetrySeconds : BannerRefreshSeconds;
         if (activeBanner != null)
         {
             nextBannerRefreshTime = Time.unscaledTime + retryDelay;
         }
-        bannerDiagnosticStatus = error == null
-            ? $"Banner load failed (retry in {retryDelay:0}s)."
-            : $"Banner failed: {error.Code} (HTTP {error.HttpStatusCode}; retry in {retryDelay:0}s).";
-        Debug.LogWarning($"[BitzAds] Banner failed: {error?.Code} (HTTP {error?.HttpStatusCode}) {error?.Message} — retry in {retryDelay:0}s");
+        bannerDiagnosticStatus = $"{issue.Headline} ({issue.CodeLabel} HTTP {issue.HttpStatus}; retry in {retryDelay:0}s).";
     }
 
     private void HandleBannerClicked()
     {
         if (this == null) return;
-        bannerDiagnosticStatus = "Banner clicked.";
+        var snap = BitzDemoTelemetryStore.LastBannerDecision;
+        BitzDemoTelemetryStore.RecordClick(
+            "BANNER",
+            currentBannerAd?.InstanceId ?? snap?.InstanceId,
+            currentBannerAd?.RequestId ?? snap?.RequestId,
+            snap?.BidModel);
+        bannerDiagnosticStatus = $"Banner clicked ({BitzDemoAccount.ActiveDisplayName}).";
+        Debug.Log($"[BitzAds] Banner clicked: req={ShortId(currentBannerAd?.RequestId)} inst={ShortId(currentBannerAd?.InstanceId)}");
     }
 
     private void StartBannerRefreshLoop()
@@ -489,10 +574,19 @@ public sealed class BitzAds : MonoBehaviour
         bannerRefreshRoutine = null;
     }
 
-    private void ClearBannerTracking()
+    private void DestroyBannerOverlay()
     {
         StopBannerRefreshLoop();
-        activeBanner = null;
+        if (activeBanner != null)
+        {
+            activeBanner.OnAdLoaded -= HandleBannerLoaded;
+            activeBanner.OnAdFailedToLoad -= HandleBannerFailed;
+            activeBanner.OnAdClicked -= HandleBannerClicked;
+            var view = activeBanner;
+            activeBanner = null;
+            view.DestroyOverlay();
+        }
+        bannerLoaded = false;
         currentBannerAd = null;
         bannerRefreshInFlight = false;
         nextBannerRefreshTime = 0f;
@@ -502,7 +596,6 @@ public sealed class BitzAds : MonoBehaviour
     {
         while (this != null && activeBanner != null)
         {
-            // Wait while the initial or previous request finishes so every loaded banner gets the full display interval.
             while (this != null && activeBanner != null && (bannerRefreshInFlight || nextBannerRefreshTime <= 0f))
             {
                 yield return null;
@@ -515,9 +608,8 @@ public sealed class BitzAds : MonoBehaviour
 
             if (this == null || activeBanner == null) yield break;
 
-            // If unfocused or covered by a fullscreen ad when due, pause until visible again instead of skipping a whole cycle.
             while (this != null && activeBanner != null &&
-                   (!Application.isFocused || MGAdsSdk.IsShowingFullScreenAd || !IsMainMenuActive() || !gameServerOnline || !AdvertisingAllowed))
+                   (!Application.isFocused || IsShowing || !IsMainMenuActive() || !gameServerOnline || !AdvertisingAllowed))
             {
                 yield return null;
             }
@@ -539,7 +631,6 @@ public sealed class BitzAds : MonoBehaviour
             scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
             scaler.referenceResolution = new Vector2(BannerReferenceWidth, BannerReferenceHeight);
             scaler.screenMatchMode = CanvasScaler.ScreenMatchMode.MatchWidthOrHeight;
-            // Match height = 1080 reference units across all aspect ratios (16:9, 20:9 phones, 720p, 1440p, Editor).
             scaler.matchWidthOrHeight = 1f;
         }
 
@@ -570,8 +661,6 @@ public sealed class BitzAds : MonoBehaviour
         var preferredWidth = Mathf.Max(1f, canvasWidth * BannerPreferredWidthPercent);
         var maxWidth = Mathf.Max(1f, canvasWidth * BannerMaxWidthPercentOfScreen);
 
-        // Scale compact banners (300x250, 320x100) up toward preferredWidth while clamping height to [15%, 28%] of 2K (2560x1440),
-        // and wide strips (728x90, 320x50) to at least 15% of 2K, capped at 70% canvas width with exact aspect ratio.
         var targetHeight = Mathf.Clamp(preferredWidth / aspect, minHeight, maxHeight);
         var targetWidth = targetHeight * aspect;
         if (targetWidth > maxWidth)
@@ -585,7 +674,6 @@ public sealed class BitzAds : MonoBehaviour
         var rect = banner.GetComponent<RectTransform>();
         if (rect == null) return;
 
-        // Custom anchor stops BannerAdView's default ApplySize from capping scale at 1x native pixels.
         banner.SetCustomAnchors(new Vector2(0.5f, 0f), new Vector2(0.5f, 0f), new Vector2(0.5f, 0f));
         banner.HeightDp = renderedSize.y;
         rect.anchoredPosition = new Vector2(0f, BannerReferenceHeight * BannerBottomMarginPercentOf2K);
@@ -617,14 +705,72 @@ public sealed class BitzAds : MonoBehaviour
             instance.Initialize();
             return;
         }
-        instance.diagnosticStatus = "Loading interstitial ad.";
-        MGAdsSdk.PreloadInterstitial((ready, error) =>
+        instance.PreloadInterstitialInternal();
+    }
+
+    private void PreloadInterstitialInternal()
+    {
+        if (readyInterstitial != null && readyInterstitial.CanShowAd())
         {
-            if (instance == null) return;
-            instance.diagnosticStatus = ready
-                ? "Interstitial ad is ready."
-                : error == null ? "Interstitial unavailable." : $"Interstitial load failed: {error.Code} (HTTP {error.HttpStatusCode}).";
-        });
+            diagnosticStatus = "Interstitial ad is ready.";
+            return;
+        }
+        if (readyInterstitial != null)
+        {
+            readyInterstitial.Destroy();
+            readyInterstitial = null;
+        }
+        if (interstitialLoading || rewardedLoading || isShowingFullScreenAd) return;
+
+        var adUnitId = MGAdsSdk.LoadedSettings?.InterstitialAdUnitId;
+        if (string.IsNullOrWhiteSpace(adUnitId))
+        {
+            diagnosticStatus = "Interstitial ad unit is not configured.";
+            return;
+        }
+
+        interstitialLoading = true;
+        var generation = ++interstitialGeneration;
+        diagnosticStatus = $"Loading interstitial ({BitzDemoAccount.ActiveDisplayName})...";
+
+        try
+        {
+            InterstitialAd.Load(adUnitId, BuildAdRequest(), (ad, error) =>
+            {
+                if (this == null || generation != interstitialGeneration || !interstitialLoading)
+                {
+                    ad?.Destroy();
+                    return;
+                }
+                interstitialLoading = false;
+                if (error != null || ad == null)
+                {
+                    var err = error ?? new LoadAdError(AdErrorCode.NoFill, "Interstitial load returned no ad.");
+                    var issue = BitzDemoTelemetryStore.RecordError("INTERSTITIAL", err, adUnitId, VerifiedAppId);
+                    diagnosticStatus = $"{issue.Headline} ({issue.CodeLabel} HTTP {issue.HttpStatus}).";
+                    return;
+                }
+                readyInterstitial = ad;
+                var interSnap = ad.Response != null
+                    ? BitzDemoTelemetryStore.RecordAdLoaded("INTERSTITIAL", ad.Response)
+                    : null;
+                if (interSnap == null)
+                    BitzDemoTelemetryStore.RecordFullScreenLoaded("INTERSTITIAL", $"Interstitial ready for {BitzDemoAccount.ActiveDisplayName}.");
+                BitzAdDiagnosticsFormatter.LogStructuredSuccess(
+                    "INTERSTITIAL",
+                    interSnap != null ? $"\"{interSnap.Title}\" ({interSnap.BidModel})" : "Preloaded & ready",
+                    ad.Response?.RequestId,
+                    ad.Response?.CampaignId,
+                    adUnitId);
+                diagnosticStatus = "Interstitial ad is ready.";
+            });
+        }
+        catch (Exception ex)
+        {
+            interstitialLoading = false;
+            diagnosticStatus = $"Interstitial load error: {ex.Message}";
+            Debug.LogWarning($"[BitzAds] Interstitial load failed: {ex.Message}");
+        }
     }
 
     public static void ShowInterstitialThen(Action continueAction)
@@ -634,14 +780,74 @@ public sealed class BitzAds : MonoBehaviour
             continueAction?.Invoke();
             return;
         }
-        MGAdsSdk.ShowInterstitial(
-            onFinished: () =>
-            {
-                if (instance != null) instance.diagnosticStatus = "Interstitial closed.";
-                continueAction?.Invoke();
-            },
-            onOpened: () => { if (instance != null) instance.diagnosticStatus = "Interstitial is showing."; },
-            onFailed: err => Debug.LogWarning($"mGAds interstitial playback failed: {err}"));
+        instance.ShowInterstitialInternal(continueAction);
+    }
+
+    private void ShowInterstitialInternal(Action continueAction)
+    {
+        if (isShowingFullScreenAd || rewardedLoading || readyInterstitial == null)
+        {
+            continueAction?.Invoke();
+            return;
+        }
+
+        var ad = readyInterstitial;
+        readyInterstitial = null;
+        if (!ad.CanShowAd())
+        {
+            ad.Destroy();
+            continueAction?.Invoke();
+            return;
+        }
+
+        isShowingFullScreenAd = true;
+        activeInterstitial = ad;
+        activeInterstitialContinue = continueAction;
+
+        ad.OnAdFullScreenContentOpened += () =>
+        {
+            if (this != null) diagnosticStatus = "Interstitial is showing.";
+        };
+        ad.OnAdClicked += () =>
+        {
+            var snap = BitzDemoTelemetryStore.LastInterstitialDecision;
+            BitzDemoTelemetryStore.RecordClick(
+                "INTERSTITIAL",
+                ad.Response?.InstanceId ?? snap?.InstanceId,
+                ad.Response?.RequestId ?? snap?.RequestId,
+                snap?.BidModel);
+            if (this != null) diagnosticStatus = "Interstitial clicked.";
+            Debug.Log($"[BitzAds] Interstitial clicked ({BitzDemoAccount.ActiveAdUserId}) req={ShortId(ad.Response?.RequestId)}");
+        };
+        ad.OnAdFullScreenContentClosed += () => FinishInterstitial(ad);
+        ad.OnAdFullScreenContentFailed += err =>
+        {
+            if (err != null)
+                BitzDemoTelemetryStore.RecordError("INTERSTITIAL", err, ad.AdUnitId, VerifiedAppId);
+            FinishInterstitial(ad);
+        };
+
+        try
+        {
+            ad.Show();
+        }
+        catch (Exception ex)
+        {
+            Debug.LogWarning($"[BitzAds] Interstitial Show failed: {ex.Message}");
+            FinishInterstitial(ad);
+        }
+    }
+
+    private void FinishInterstitial(InterstitialAd ad)
+    {
+        if (activeInterstitial != ad) return;
+        activeInterstitial = null;
+        isShowingFullScreenAd = false;
+        diagnosticStatus = "Interstitial closed.";
+        var next = activeInterstitialContinue;
+        activeInterstitialContinue = null;
+        ad?.Destroy();
+        next?.Invoke();
     }
 
     public static void ShowRewarded(string appId, string adUnitId, string customData, Action<RewardedDisplayResult> finished)
@@ -659,12 +865,8 @@ public sealed class BitzAds : MonoBehaviour
 
     public static void ShowSandboxRewardedTest(Action<RewardedDisplayResult> finished)
     {
-#if UNITY_EDITOR || DEVELOPMENT_BUILD
         if (instance == null) { finished?.Invoke(RewardedDisplayResult.Unavailable); return; }
         instance.RunRewarded(VerifiedAppId, ConfiguredRewardedAdUnitId, null, (result, _) => finished?.Invoke(result), true, null);
-#else
-        finished?.Invoke(RewardedDisplayResult.Unavailable);
-#endif
     }
 
     private void RunRewarded(
@@ -673,6 +875,7 @@ public sealed class BitzAds : MonoBehaviour
     {
         lastRewardedFailure = AdFailureReason.None;
         lastRewardedError = null;
+        lastRewardedIssue = null;
         if (!AdvertisingAllowed)
         {
             lastRewardedFailure = AdFailureReason.AdvertisingNotAllowed;
@@ -690,6 +893,13 @@ public sealed class BitzAds : MonoBehaviour
             finished?.Invoke(RewardedDisplayResult.Unavailable, null);
             return;
         }
+        if (isShowingFullScreenAd || rewardedLoading)
+        {
+            lastRewardedFailure = AdFailureReason.Busy;
+            diagnosticStatus = DescribeFailure(lastRewardedFailure);
+            finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+            return;
+        }
         if (!diagnosticOnly && string.IsNullOrWhiteSpace(customData))
         {
             lastRewardedFailure = AdFailureReason.NotConfigured;
@@ -698,39 +908,178 @@ public sealed class BitzAds : MonoBehaviour
             return;
         }
 
+        var resolvedUnitId = !string.IsNullOrWhiteSpace(adUnitId) ? adUnitId.Trim() : ConfiguredRewardedAdUnitId;
+        if (string.IsNullOrWhiteSpace(resolvedUnitId))
+        {
+            lastRewardedFailure = AdFailureReason.NotConfigured;
+            diagnosticStatus = "Rewarded ad unit is not configured.";
+            finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+            return;
+        }
+
+        rewardedLoading = true;
+        var generation = ++rewardedGeneration;
+        var earned = false;
         string earnedReceipt = null;
-        diagnosticStatus = "Loading rewarded ad.";
-        MGAdsSdk.ShowRewarded(
-            customData: customData,
-            onEarned: reward =>
+        LoadAdError playError = null;
+        var completed = false;
+
+        void CompleteRewarded(RewardedAd adToDispose)
+        {
+            if (completed) return;
+            completed = true;
+            rewardedLoading = false;
+            activeRewardedCancel = null;
+            if (activeRewarded == adToDispose) activeRewarded = null;
+            isShowingFullScreenAd = false;
+            adToDispose?.Destroy();
+
+            if (this == null) return;
+            if (earned)
             {
-                earnedReceipt = reward?.Receipt;
-                if (!string.IsNullOrEmpty(earnedReceipt)) receiptAvailable?.Invoke(earnedReceipt);
-            },
-            onFinished: (earned, error) =>
+                diagnosticStatus = "Rewarded playback completed; server verification is required.";
+                finished?.Invoke(RewardedDisplayResult.VerificationPending, earnedReceipt);
+            }
+            else if (playError != null)
             {
-                if (this == null) return;
-                if (earned)
+                lastRewardedError = playError;
+                lastRewardedFailure = MapError(playError);
+                lastRewardedIssue = BitzDemoTelemetryStore.RecordError("REWARDED", playError, resolvedUnitId, appId ?? VerifiedAppId);
+                diagnosticStatus = $"{lastRewardedIssue.Headline} ({lastRewardedIssue.CodeLabel} HTTP {lastRewardedIssue.HttpStatus}).";
+                finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+            }
+            else
+            {
+                diagnosticStatus = "Rewarded ad closed without a verified game reward.";
+                finished?.Invoke(RewardedDisplayResult.Closed, null);
+            }
+        }
+
+        activeRewardedCancel = () =>
+        {
+            playError = new LoadAdError(AdErrorCode.PlaybackAborted, "Rewarded ad cancelled because server went offline.");
+            CompleteRewarded(activeRewarded);
+        };
+
+        diagnosticStatus = $"Loading rewarded ad ({BitzDemoAccount.ActiveDisplayName})...";
+        var req = BuildAdRequest(appId, BitzDemoAccount.ActivePlayerId, customData);
+
+        try
+        {
+            RewardedAd.Load(resolvedUnitId, req, (ad, error) =>
+            {
+                if (this == null || generation != rewardedGeneration || !rewardedLoading)
                 {
-                    diagnosticStatus = "Rewarded playback completed; server verification is required.";
-                    finished?.Invoke(RewardedDisplayResult.VerificationPending, earnedReceipt);
+                    ad?.Destroy();
+                    return;
                 }
-                else if (error != null)
+                rewardedLoading = false;
+                if (error != null || ad == null)
                 {
-                    lastRewardedError = error;
-                    lastRewardedFailure = MapError(error);
-                    diagnosticStatus = $"Rewarded failed: {error.Code} (HTTP {error.HttpStatusCode}) {error.Message}";
-                    finished?.Invoke(RewardedDisplayResult.Unavailable, null);
+                    playError = error ?? new LoadAdError(AdErrorCode.NoFill, "Rewarded ad is unavailable.");
+                    CompleteRewarded(ad);
+                    return;
                 }
-                else
+
+                activeRewarded = ad;
+                isShowingFullScreenAd = true;
+                var rewSnap = ad.Response != null
+                    ? BitzDemoTelemetryStore.RecordAdLoaded("REWARDED", ad.Response)
+                    : null;
+                if (rewSnap == null)
+                    BitzDemoTelemetryStore.RecordFullScreenLoaded("REWARDED", $"Rewarded video ready ({BitzDemoAccount.ActiveDisplayName}).");
+                BitzAdDiagnosticsFormatter.LogStructuredSuccess(
+                    "REWARDED",
+                    rewSnap != null ? $"\"{rewSnap.Title}\" ({rewSnap.BidModel})" : "Loaded & showing",
+                    ad.Response?.RequestId,
+                    ad.Response?.CampaignId,
+                    resolvedUnitId);
+
+                ad.OnAdFullScreenContentOpened += () =>
                 {
-                    diagnosticStatus = "Rewarded ad closed without a verified game reward.";
-                    finished?.Invoke(RewardedDisplayResult.Closed, null);
+                    if (this != null) diagnosticStatus = "Rewarded ad is showing.";
+                };
+                ad.OnAdClicked += () =>
+                {
+                    var snap = BitzDemoTelemetryStore.LastRewardedDecision;
+                    BitzDemoTelemetryStore.RecordClick(
+                        "REWARDED",
+                        ad.Response?.InstanceId ?? snap?.InstanceId,
+                        ad.Response?.RequestId ?? snap?.RequestId,
+                        snap?.BidModel);
+                    if (this != null) diagnosticStatus = "Rewarded ad clicked mid-video.";
+                    Debug.Log($"[BitzAds] Rewarded clicked ({BitzDemoAccount.ActiveAdUserId}) req={ShortId(ad.Response?.RequestId)}");
+                };
+                ad.OnUserEarnedReward += reward =>
+                {
+                    earned = true;
+                    earnedReceipt = reward?.Receipt;
+                    BitzDemoTelemetryStore.RecordRewardEarned(
+                        string.IsNullOrEmpty(earnedReceipt)
+                            ? "PoP verified (awaiting S2S /mgads/reward)."
+                            : "PoP verified with signed receipt.");
+                    if (!string.IsNullOrEmpty(earnedReceipt)) receiptAvailable?.Invoke(earnedReceipt);
+                };
+                ad.OnAdFullScreenContentClosed += () => CompleteRewarded(ad);
+                ad.OnAdFullScreenContentFailed += err =>
+                {
+                    playError = err ?? new LoadAdError(AdErrorCode.PlaybackAborted, "Rewarded playback failed.");
+                    CompleteRewarded(ad);
+                };
+
+                try
+                {
+                    ad.Show(null);
                 }
-            },
-            onOpened: () => { if (this != null) diagnosticStatus = "Rewarded ad is showing."; },
-            appIdOverride: appId,
-            adUnitIdOverride: adUnitId);
+                catch (Exception ex)
+                {
+                    playError = new LoadAdError(AdErrorCode.InternalError, "Could not show rewarded ad: " + ex.Message);
+                    CompleteRewarded(ad);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            playError = new LoadAdError(AdErrorCode.InternalError, "Could not load rewarded ad: " + ex.Message);
+            CompleteRewarded(null);
+        }
+    }
+
+    private void ResetAllAdsInternal()
+    {
+        DestroyBannerOverlay();
+        interstitialGeneration++;
+        rewardedGeneration++;
+        interstitialLoading = false;
+        rewardedLoading = false;
+        isShowingFullScreenAd = false;
+
+        if (readyInterstitial != null)
+        {
+            readyInterstitial.Destroy();
+            readyInterstitial = null;
+        }
+        if (activeInterstitial != null)
+        {
+            var ad = activeInterstitial;
+            activeInterstitial = null;
+            var next = activeInterstitialContinue;
+            activeInterstitialContinue = null;
+            ad.Destroy();
+            next?.Invoke();
+        }
+        if (activeRewardedCancel != null)
+        {
+            var cancel = activeRewardedCancel;
+            activeRewardedCancel = null;
+            cancel.Invoke();
+        }
+        else if (activeRewarded != null)
+        {
+            activeRewarded.Destroy();
+            activeRewarded = null;
+        }
+        MGAdsSdk.ResetManagedAds();
     }
 
     private static AdFailureReason MapError(LoadAdError error)
@@ -738,8 +1087,13 @@ public sealed class BitzAds : MonoBehaviour
         if (error == null) return AdFailureReason.LoadFailed;
         if (error.Code == AdErrorCode.NoFill) return AdFailureReason.NoFill;
         if (error.Code == AdErrorCode.FormatMismatch) return AdFailureReason.FormatMismatch;
-        if (error.Code == AdErrorCode.NetworkError || error.Code == AdErrorCode.Timeout) return AdFailureReason.NetworkError;
-        if (error.Code == AdErrorCode.PlaybackAborted) return AdFailureReason.PlaybackAborted;
+        if (error.Code == AdErrorCode.AlreadyShowing) return AdFailureReason.Busy;
+        if (error.Code == AdErrorCode.NotInitialized) return AdFailureReason.SdkNotReady;
+        if (error.Code == AdErrorCode.InvalidConfiguration) return AdFailureReason.NotConfigured;
+        if (error.Code == AdErrorCode.NetworkError || error.Code == AdErrorCode.Timeout || error.Code == AdErrorCode.AssetDownloadFailed)
+            return AdFailureReason.NetworkError;
+        if (error.Code == AdErrorCode.PlaybackAborted || error.Code == AdErrorCode.PlaybackFailed)
+            return AdFailureReason.PlaybackAborted;
         if (error.IsVerificationRejected) return AdFailureReason.VerificationRejected;
         return AdFailureReason.LoadFailed;
     }
@@ -747,6 +1101,7 @@ public sealed class BitzAds : MonoBehaviour
     private void OnDestroy()
     {
         SceneManager.sceneLoaded -= HandleSceneLoaded;
+        BitzDemoAccount.AccountChanged -= HandleAccountChanged;
         if (subscribedLocalClient != null)
         {
             subscribedLocalClient.StateChanged -= HandleLocalServerStateChanged;
@@ -757,11 +1112,14 @@ public sealed class BitzAds : MonoBehaviour
             StopCoroutine(hostedHealthRoutine);
             hostedHealthRoutine = null;
         }
-        ClearBannerTracking();
         if (instance == this)
         {
-            MGAdsSdk.ResetManagedAds();
+            ResetAllAdsInternal();
             instance = null;
+        }
+        else
+        {
+            DestroyBannerOverlay();
         }
     }
 }

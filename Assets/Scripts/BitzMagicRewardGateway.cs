@@ -1,6 +1,4 @@
 using System;
-using System.Security.Cryptography;
-using System.Text;
 using System.Threading.Tasks;
 using Bitz_Server;
 using Cysharp.Net.Http;
@@ -25,12 +23,8 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         public string rootCertificateResource;
     }
 
-    private const string DeviceHashPrefsKey = "bitz.deviceHash.v1";
-
     private readonly GrpcChannel channel;
     private readonly IBitzRewardGameV1 client;
-    private readonly string deviceHash;
-    private readonly string playerId;
 
     public string ServerUrl { get; }
     public string LastConnectionError { get; private set; }
@@ -40,8 +34,6 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         this.channel = channel;
         ServerUrl = serverUrl;
         client = MagicOnionClient.Create<IBitzRewardGameV1>(channel);
-        deviceHash = LoadOrCreateDeviceHash();
-        playerId = DerivePlayerUuid(deviceHash);
     }
 
     public static bool TryGetHostedServerUrl(out string url)
@@ -86,9 +78,9 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         catch (Exception) { return null; }
     }
 
-    public string CurrentPlayerId => playerId;
+    public string CurrentPlayerId => BitzDemoAccount.ActivePlayerId;
 
-    public Task<bool> EnsureSignedInAsync() => Task.FromResult(!string.IsNullOrEmpty(deviceHash));
+    public Task<bool> EnsureSignedInAsync() => Task.FromResult(!string.IsNullOrEmpty(BitzDemoAccount.ActiveDeviceHash));
 
     public async Task<BitzRewardReply> GetLivesAsync()
     {
@@ -96,7 +88,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .GetLivesAsync(new RewardGameRequest { DeviceHash = deviceHash });
+                .GetLivesAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -108,7 +100,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .StartAsync(new RewardGameRequest { DeviceHash = deviceHash, RequestId = requestId, MapId = mapId });
+                .StartAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, RequestId = requestId, MapId = mapId });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -120,7 +112,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .PrepareAsync(new RewardGameRequest { DeviceHash = deviceHash, RequestId = requestId });
+                .PrepareAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, RequestId = requestId });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -132,7 +124,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .GetRewardStatusAsync(new RewardGameRequest { DeviceHash = deviceHash, AttemptId = attemptId });
+                .GetRewardStatusAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, AttemptId = attemptId });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -144,73 +136,44 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .SubmitReceiptAsync(new RewardGameRequest { DeviceHash = deviceHash, Receipt = receipt });
+                .SubmitReceiptAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, Receipt = receipt });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
     }
 
-    private static string LoadOrCreateDeviceHash()
+    /// <summary>
+    /// Demo helper: drains remaining server lives down to 0 via standard StartAsync calls so the
+    /// Rewarded S2S revive flow can be triggered immediately without needing custom server endpoints.
+    /// </summary>
+    public async Task<BitzRewardReply> DrainLivesToZeroAsync()
     {
-        var existing = PlayerPrefs.GetString(DeviceHashPrefsKey, "").Trim();
-        if (IsValidDeviceHash(existing)) return existing;
+        var current = await GetLivesAsync();
+        if (current == null || current.Code != "Ok" || !current.Lives.HasValue)
+            return current ?? UnavailableReply();
 
-        // Generate a high-entropy 64-char SHA-256 hex digest (never send raw deviceUniqueIdentifier).
-        var entropy = new byte[32];
-        using (var rng = RandomNumberGenerator.Create())
+        var remaining = current.Lives.Value;
+        var spent = 0;
+        var last = current;
+        while (remaining > 0 && spent < 10)
         {
-            rng.GetBytes(entropy);
+            last = await SpendLifeAsync(Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+            if (last == null) return UnavailableReply();
+            if (last.Code == "NoLives")
+            {
+                last.Lives = 0;
+                break;
+            }
+            if (last.Code != "Ok") break;
+            spent++;
+            remaining = last.Lives ?? (remaining - 1);
         }
-        string rawDevice = "";
-        try { rawDevice = SystemInfo.deviceUniqueIdentifier ?? ""; }
-        catch (Exception) { rawDevice = ""; }
 
-        var payload = Encoding.UTF8.GetBytes("bitz-client-v1:" + rawDevice + ":" + Convert.ToBase64String(entropy));
-        string hash;
-        using (var sha = SHA256.Create())
-        {
-            hash = ToLowerHex(sha.ComputeHash(payload));
-        }
-
-        PlayerPrefs.SetString(DeviceHashPrefsKey, hash);
-        PlayerPrefs.Save();
-        return hash;
-    }
-
-    private static bool IsValidDeviceHash(string value)
-    {
-        if (string.IsNullOrEmpty(value) || value.Length < 32 || value.Length > 128) return false;
-        for (var i = 0; i < value.Length; i++)
-        {
-            var c = value[i];
-            var ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
-            if (!ok) return false;
-        }
-        return true;
-    }
-
-    // Mirrors Bitz-Server DeviceIdentityVerifier UUIDv5 derivation so local PlayerPrefs keys match server player IDs
-    // without ever storing the raw deviceHash credential inside attempt keys.
-    private static string DerivePlayerUuid(string hash)
-    {
-        byte[] digest;
-        using (var sha = SHA256.Create())
-        {
-            digest = sha.ComputeHash(Encoding.ASCII.GetBytes("bitz-device-v1:" + hash));
-        }
-        var b = new byte[16];
-        Array.Copy(digest, 0, b, 0, 16);
-        b[6] = (byte)((b[6] & 0x0F) | 0x50);
-        b[8] = (byte)((b[8] & 0x3F) | 0x80);
-        // Format RFC 4122 big-endian UUID bytes directly.
-        return $"{b[0]:x2}{b[1]:x2}{b[2]:x2}{b[3]:x2}-{b[4]:x2}{b[5]:x2}-{b[6]:x2}{b[7]:x2}-{b[8]:x2}{b[9]:x2}-{b[10]:x2}{b[11]:x2}{b[12]:x2}{b[13]:x2}{b[14]:x2}{b[15]:x2}";
-    }
-
-    private static string ToLowerHex(byte[] bytes)
-    {
-        var sb = new StringBuilder(bytes.Length * 2);
-        for (var i = 0; i < bytes.Length; i++) sb.Append(bytes[i].ToString("x2"));
-        return sb.ToString();
+        BitzDemoTelemetryStore.RecordServerOrReward(
+            "SERVER",
+            "DRAIN LIVES",
+            $"Spent {spent} life(s) for {BitzDemoAccount.ActiveDisplayName} -> Lives={last.Lives?.ToString() ?? "?"}");
+        return last;
     }
 
     private BitzRewardReply HandleReply(RewardGameReply result)

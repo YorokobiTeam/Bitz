@@ -25,6 +25,7 @@ public sealed class BitzHealth : MonoBehaviour
 {
     [SerializeField, Min(1)] private int maxHealth = 5;
     [SerializeField, Min(1)] private int damagePerMiss = 1;
+    public static BitzHealth ActiveInstance { get; private set; }
     public int Current { get; private set; }
     public int Maximum => maxHealth;
     public bool IsDead => Current <= 0;
@@ -46,6 +47,7 @@ public sealed class BitzHealth : MonoBehaviour
 
     private void Awake()
     {
+        ActiveInstance = this;
         maxHealth = Mathf.Max(1, maxHealth);
         damagePerMiss = Mathf.Max(1, damagePerMiss);
         Current = maxHealth;
@@ -55,8 +57,19 @@ public sealed class BitzHealth : MonoBehaviour
 
     private void OnDestroy()
     {
+        if (ActiveInstance == this) ActiveInstance = null;
         if (statusSource != null) statusSource.StatusChanged -= HandleProviderStatus;
         statusSource = null;
+    }
+
+    /// <summary>Demo helper: immediately drains gameplay HP to 0 so the real OUT OF HP revive overlay appears.</summary>
+    public void TriggerDemoDeath()
+    {
+        if (IsDead) return;
+        Current = 0;
+        RefreshUi();
+        Died?.Invoke();
+        RefreshOption();
     }
 
     public void SetReviveProvider(IBitzReviveProvider provider)
@@ -186,15 +199,15 @@ public sealed class BitzHealth : MonoBehaviour
         var veil = MakeImage("Death overlay", root.transform, new Color(0.02f, 0.02f, 0.05f, 0.8f));
         Stretch(veil.rectTransform, 0); deathPanel = veil.gameObject;
         var panel = MakeImage("Death panel", veil.transform, new Color(0.12f, 0.13f, 0.18f, 1));
-        SetRect(panel.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), Vector2.zero, new Vector2(600, 350), new Vector2(.5f, .5f));
+        SetRect(panel.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), Vector2.zero, new Vector2(680, 410), new Vector2(.5f, .5f));
         var title = MakeText("Death title", panel.transform, 36, TextAnchor.MiddleCenter); title.text = "OUT OF HP";
-        SetRect(title.rectTransform, new Vector2(.5f, 1), new Vector2(.5f, 1), new Vector2(0, -32), new Vector2(520, 55), new Vector2(.5f, 1));
-        statusText = MakeText("Revive status", panel.transform, 22, TextAnchor.MiddleCenter);
+        SetRect(title.rectTransform, new Vector2(.5f, 1), new Vector2(.5f, 1), new Vector2(0, -28), new Vector2(600, 52), new Vector2(.5f, 1));
+        statusText = MakeText("Revive status", panel.transform, 19, TextAnchor.MiddleCenter);
         statusText.text = "Watch a rewarded ad to revive.";
-        SetRect(statusText.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), new Vector2(0, 30), new Vector2(530, 80), new Vector2(.5f, .5f));
-        reviveButton = MakeButton("Watch ad to revive", panel.transform, new Vector2(0, -62), RequestRevive);
+        SetRect(statusText.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), new Vector2(0, 38), new Vector2(620, 128), new Vector2(.5f, .5f));
+        reviveButton = MakeButton("Watch ad to revive", panel.transform, new Vector2(0, -76), RequestRevive);
         reviveButtonText = reviveButton.GetComponentInChildren<Text>();
-        backToMenuButton = MakeButton("Back to menu", panel.transform, new Vector2(0, -138), ReturnToMenu);
+        backToMenuButton = MakeButton("Back to menu", panel.transform, new Vector2(0, -150), ReturnToMenu);
     }
 
     private void ReturnToMenu()
