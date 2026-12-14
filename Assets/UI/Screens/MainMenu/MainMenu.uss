@@ -269,20 +269,6 @@
     flex-shrink: 0;
 }
 
-.account-lives-badge {
-    font-size: 20px;
-    color: var(--acc-gold);
-    background-color: var(--acc-gold-dim);
-    border-top-left-radius: 4px;
-    border-top-right-radius: 4px;
-    border-bottom-left-radius: 4px;
-    border-bottom-right-radius: 4px;
-    padding: 4px 12px;
-    margin-right: 14px;
-    -unity-font-definition: url("project://database/Assets/Fonts/Lexend.ttf?fileID=12800000&guid=0ae250f77a58f624a8ed65119e79cb9e&type=3#Lexend");
-    -unity-font-style: bold;
-}
-
 .account-chevron {
     font-size: 24px;
     color: var(--acc-gold);

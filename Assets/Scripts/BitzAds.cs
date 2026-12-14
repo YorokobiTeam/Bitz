@@ -47,11 +47,14 @@ public sealed class BitzAds : MonoBehaviour
     private const float BannerBottomMarginPercentOf2K = 0.018f;
     private const float DefaultBannerAspect = 320f / 50f;
     private const float HostedHealthProbeIntervalSeconds = 15f;
+    private const float HostedHealthOfflineRetrySeconds = 2f;
+    private const float BannerInFlightTimeoutSeconds = 10f;
 
     private bool initializing;
     private bool preloadWhenReady;
     private bool bannerRequested;
     private bool bannerRefreshInFlight;
+    private float bannerRefreshStartedAt;
     private bool bannerLoaded;
     private bool gameServerOnline;
     private string hostedHealthUrl;
@@ -260,14 +263,16 @@ public sealed class BitzAds : MonoBehaviour
         while (this != null)
         {
             yield return ProbeHostedHealthOnce();
-            yield return new WaitForSecondsRealtime(HostedHealthProbeIntervalSeconds);
+            // Retry quickly (every 2s) when offline/starting up; check every 15s once online.
+            var delay = gameServerOnline ? HostedHealthProbeIntervalSeconds : HostedHealthOfflineRetrySeconds;
+            yield return new WaitForSecondsRealtime(delay);
         }
     }
 
     private IEnumerator ProbeHostedHealthOnce()
     {
         using var req = UnityWebRequest.Get(hostedHealthUrl);
-        req.timeout = 3;
+        req.timeout = 5;
         yield return req.SendWebRequest();
         var online = req.result == UnityWebRequest.Result.Success && req.responseCode >= 200 && req.responseCode < 300;
         SetGameServerOnline(online);
@@ -291,12 +296,19 @@ public sealed class BitzAds : MonoBehaviour
             return;
         }
 
-        if (!changed || !AdvertisingAllowed) return;
+        if (!AdvertisingAllowed) return;
 
         if (!MGAdsSdk.IsInitialized)
         {
             if (IsMainMenuActive()) bannerRequested = true;
-            Initialize();
+            if (!initializing) Initialize();
+            return;
+        }
+
+        if (!changed)
+        {
+            // Safety net: if we're online and initialized on MainMenu with no banner yet, kick off the 3s initial load.
+            if (IsMainMenuActive() && activeBanner == null && HasBannerAdUnit) ShowBannerInternal();
             return;
         }
 
@@ -431,6 +443,7 @@ public sealed class BitzAds : MonoBehaviour
         if (string.IsNullOrWhiteSpace(adUnitId)) return;
 
         bannerRefreshInFlight = true;
+        bannerRefreshStartedAt = Time.unscaledTime;
         bannerLoaded = false;
         nextBannerRefreshTime = 0f;
         bannerDiagnosticStatus = $"Loading banner for {BitzDemoAccount.ActiveDisplayName}...";
@@ -481,6 +494,7 @@ public sealed class BitzAds : MonoBehaviour
         if (string.IsNullOrWhiteSpace(adUnitId)) return;
 
         bannerRefreshInFlight = true;
+        bannerRefreshStartedAt = Time.unscaledTime;
         nextBannerRefreshTime = 0f;
         bannerDiagnosticStatus = $"Refreshing banner ({trigger} / {BitzDemoAccount.ActiveDisplayName})...";
         try
@@ -598,6 +612,19 @@ public sealed class BitzAds : MonoBehaviour
         {
             while (this != null && activeBanner != null && (bannerRefreshInFlight || nextBannerRefreshTime <= 0f))
             {
+                if (bannerRefreshInFlight && Time.unscaledTime - bannerRefreshStartedAt > BannerInFlightTimeoutSeconds)
+                {
+                    bannerRefreshInFlight = false;
+                    var retry = currentBannerAd == null ? BannerInitialRetrySeconds : BannerRefreshSeconds;
+                    nextBannerRefreshTime = Time.unscaledTime + retry;
+                    bannerDiagnosticStatus = $"Banner request timed out; retrying in {retry:0}s.";
+                    break;
+                }
+                if (!bannerRefreshInFlight && nextBannerRefreshTime <= 0f)
+                {
+                    nextBannerRefreshTime = Time.unscaledTime + (currentBannerAd == null ? BannerInitialRetrySeconds : BannerRefreshSeconds);
+                    break;
+                }
                 yield return null;
             }
 

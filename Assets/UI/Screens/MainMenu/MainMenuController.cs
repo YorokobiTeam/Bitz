@@ -36,9 +36,7 @@ public class MainMenuController : MonoBehaviour
     private VisualElement accountBackdrop;
     private Button accountStripeHeader;
     private Label accountActiveName;
-    private Label accountLivesBadge;
     private Label accountChevron;
-    private VisualElement accountMeterFill;
     private VisualElement accountDropdown;
     private ScrollView accountOptionList;
     private VisualElement addAccountRow;
@@ -47,8 +45,6 @@ public class MainMenuController : MonoBehaviour
     private Button addAccountToggleBtn;
     private Button newGuestBtn;
     private bool accountDropdownOpen;
-    private BitzMagicRewardGateway accountLivesGateway;
-    private int accountLivesRequestId;
 
 
     public AudioImporter audioImporter;
@@ -286,8 +282,6 @@ public class MainMenuController : MonoBehaviour
     private void OnDestroy()
     {
         BitzDemoAccount.AccountChanged -= HandleAccountChanged;
-        accountLivesGateway?.Dispose();
-        accountLivesGateway = null;
     }
 
     private void InitializeAccountSwitcher()
@@ -298,9 +292,7 @@ public class MainMenuController : MonoBehaviour
         accountBackdrop = docRoot.Q<VisualElement>("AccountBackdrop");
         accountStripeHeader = docRoot.Q<Button>("AccountStripeHeader");
         accountActiveName = docRoot.Q<Label>("AccountActiveName");
-        accountLivesBadge = docRoot.Q<Label>("AccountLivesBadge");
         accountChevron = docRoot.Q<Label>("AccountChevron");
-        accountMeterFill = docRoot.Q<VisualElement>("AccountStripeMeterFill");
         accountDropdown = docRoot.Q<VisualElement>("AccountDropdown");
         accountOptionList = docRoot.Q<ScrollView>("AccountOptionList");
         addAccountRow = docRoot.Q<VisualElement>("AddAccountRow");
@@ -351,17 +343,13 @@ public class MainMenuController : MonoBehaviour
         }
 
         BitzDemoAccount.AccountChanged += HandleAccountChanged;
-        accountLivesGateway = BitzMagicRewardGateway.CreateIfConfigured();
-
         RefreshAccountHeaderAndList();
-        RefreshAccountLivesAsync();
     }
 
     private void HandleAccountChanged(string _)
     {
         if (this == null) return;
         RefreshAccountHeaderAndList();
-        RefreshAccountLivesAsync();
     }
 
     private void ToggleAccountDropdown()
@@ -471,53 +459,6 @@ public class MainMenuController : MonoBehaviour
             };
             accountOptionList.Add(row);
         }
-    }
-
-    private async void RefreshAccountLivesAsync()
-    {
-        if (accountLivesBadge == null) return;
-        var reqId = ++accountLivesRequestId;
-        accountLivesBadge.text = "LIVES ...";
-
-        if (accountLivesGateway == null)
-        {
-            accountLivesGateway = BitzMagicRewardGateway.CreateIfConfigured();
-        }
-        if (accountLivesGateway == null)
-        {
-            accountLivesBadge.text = "LIVES --";
-            SetMeterFill(1f);
-            return;
-        }
-
-        try
-        {
-            var reply = await accountLivesGateway.GetLivesAsync();
-            if (this == null || reqId != accountLivesRequestId) return;
-            if (reply?.Code == "Ok" && reply.Lives.HasValue)
-            {
-                var lives = reply.Lives.Value;
-                accountLivesBadge.text = $"LIVES {lives}";
-                SetMeterFill(Mathf.Clamp01(lives / 3f));
-            }
-            else
-            {
-                accountLivesBadge.text = "LIVES --";
-                SetMeterFill(0.15f);
-            }
-        }
-        catch (Exception)
-        {
-            if (this == null || reqId != accountLivesRequestId) return;
-            accountLivesBadge.text = "LIVES --";
-            SetMeterFill(0.15f);
-        }
-    }
-
-    private void SetMeterFill(float ratio)
-    {
-        if (accountMeterFill == null) return;
-        accountMeterFill.style.width = Length.Percent(Mathf.Clamp01(ratio) * 100f);
     }
 
     private void PlayUiSfx()

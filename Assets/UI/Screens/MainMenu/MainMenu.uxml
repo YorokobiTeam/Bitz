@@ -31,7 +31,6 @@
                     </ui:VisualElement>
                 </ui:VisualElement>
                 <ui:VisualElement class="account-stripe-right">
-                    <ui:Label text="LIVES --" name="AccountLivesBadge" class="account-lives-badge" />
                     <ui:Label text="v" name="AccountChevron" class="account-chevron" />
                 </ui:VisualElement>
             </ui:Button>
