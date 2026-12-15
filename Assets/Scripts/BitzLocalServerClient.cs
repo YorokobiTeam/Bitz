@@ -134,6 +134,14 @@ public sealed class BitzLocalServerClient : MonoBehaviour
 
     public void BeginAutoConnect()
     {
+        if (BitzMagicRewardGateway.TryGetHostedServerUrl(out _))
+        {
+            // Hosted production Bitz-Server uses gRPC + /health rather than local /demo/* HTTP endpoints.
+            autoConnectEnabled = false;
+            LastError = null;
+            SetState(ConnectionState.Disconnected);
+            return;
+        }
         autoConnectEnabled = true;
         if (string.IsNullOrEmpty(ResolveBaseUrl()))
         {

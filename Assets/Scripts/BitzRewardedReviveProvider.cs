@@ -43,12 +43,45 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
     private IBitzRewardedAdPresenter presenter;
     private bool busy;
     private const string Prefix = "bitz.rewardAttempt.v1.";
+    private const string CooldownKeyPrefix = "bitz.reviveCooldownUntil.v1.";
+    public const float ReviveCooldownSeconds = 30f;
 
     public string LastStatusMessage { get; private set; }
     public event Action<string> StatusChanged;
 
     public void Configure(IBitzRewardGateway rewardGateway, IBitzRewardedAdPresenter adPresenter = null)
     { gateway = rewardGateway; presenter = adPresenter ?? new SdkPresenter(); }
+
+    /// <summary>Remaining seconds on the server's post-revive cooldown for this player, or 0 when ready.</summary>
+    public static float GetCooldownRemainingSeconds(string playerId)
+    {
+        if (string.IsNullOrWhiteSpace(playerId)) return 0f;
+        var raw = PlayerPrefs.GetString(CooldownKeyPrefix + playerId, "");
+        if (!long.TryParse(raw, out var untilMs)) return 0f;
+        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var remMs = untilMs - nowMs;
+        if (remMs <= 0)
+        {
+            PlayerPrefs.DeleteKey(CooldownKeyPrefix + playerId);
+            return 0f;
+        }
+        return remMs / 1000f;
+    }
+
+    private static void RecordReviveCooldown(string playerId, float seconds = ReviveCooldownSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(playerId) || seconds <= 0f) return;
+        var untilMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)(seconds * 1000f);
+        PlayerPrefs.SetString(CooldownKeyPrefix + playerId, untilMs.ToString());
+        PlayerPrefs.Save();
+    }
+
+    /// <summary>Clears only local pending revive tracking keys for a player (never grants a reward).</summary>
+    public static void ClearLocalPendingState(string playerId)
+    {
+        if (string.IsNullOrWhiteSpace(playerId)) return;
+        Clear(Prefix + playerId + ".");
+    }
 
     private void ReportStatus(string message)
     {
@@ -106,13 +139,6 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             if (this == null) return;
             if (gateway.CurrentPlayerId == owner && result?.Code == "Ok" && result.Lives.HasValue)
             {
-                if (result.Lives.Value > 0)
-                {
-                    var count = result.Lives.Value;
-                    LastStatusMessage = $"Use one life to continue ({count} {(count == 1 ? "life" : "lives")} left).";
-                    completed?.Invoke(BitzReviveOption.UseLife);
-                    return;
-                }
                 if (presenter is IBitzRewardedAdAvailability availability)
                 {
                     var blockReason = availability.CheckBeforePrepare();
@@ -186,7 +212,10 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
                 var oldStatus = await gateway.GetStatusAsync(oldAttempt);
                 if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
                 if (oldStatus?.Code == "Granted") return await SpendLife(owner, key);
-                if (oldStatus == null || oldStatus.Code == "Unavailable" || oldStatus.Code == "Unauthorized") return BitzReviveResult.Pending;
+                if (oldStatus == null ||
+                    string.Equals(oldStatus.Code, "Unavailable", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(oldStatus.Code, "Unauthorized", StringComparison.OrdinalIgnoreCase))
+                    return BitzReviveResult.Pending;
             }
             Clear(key);
         }
@@ -203,25 +232,62 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
         {
             ReportStatus("Verifying reward receipt...");
             var claim = await gateway.SubmitReceiptAsync(receipt);
+            Debug.Log($"[BitzRevive] SubmitReceipt (resume) -> code={claim?.Code ?? "null"}");
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
             if (claim?.Code == "Granted") return await SpendLife(owner, key);
-            if (claim?.Code == "Rejected") { Clear(key); ReportStatus("Reward receipt was rejected by the server."); return BitzReviveResult.Unavailable; }
+            if (claim?.Code == "Rejected")
+            {
+                if (!string.IsNullOrEmpty(attempt))
+                {
+                    var fallbackStatus = await gateway.GetStatusAsync(attempt);
+                    Debug.Log($"[BitzRevive] GetStatus (after rejected receipt) -> code={fallbackStatus?.Code ?? "null"}");
+                    if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
+                    if (fallbackStatus?.Code == "Granted") return await SpendLife(owner, key);
+                }
+                Clear(key);
+                ReportStatus("Reward receipt was rejected by the server.");
+                return BitzReviveResult.Unavailable;
+            }
+            // Receipt endpoint may be disabled (S2S-only server). Keep the saved receipt for retry,
+            // and fall through to CheckStatus(attempt) so S2S callback grants are observed.
+            if (!string.IsNullOrEmpty(attempt))
+            {
+                ReportStatus("Waiting for server S2S reward confirmation...");
+                return await CheckStatus(owner, key, attempt);
+            }
+            ReportStatus("Reward verification is still pending. Please check again.");
             return BitzReviveResult.Pending;
         }
         if (!string.IsNullOrEmpty(attempt) && PlayerPrefs.GetInt(key + "awaiting", 0) == 1)
+        {
+            ReportStatus("Checking server reward status...");
             return await CheckStatus(owner, key, attempt);
+        }
 
-        ReportStatus("Checking lives...");
+        ReportStatus("Preparing revive on server...");
         var lives = await gateway.GetLivesAsync();
+        Debug.Log($"[BitzRevive] GetLives -> code={lives?.Code ?? "null"}, lives={lives?.Lives}");
         if (gateway.CurrentPlayerId != owner || lives?.Code != "Ok" || !lives.Lives.HasValue)
         {
             ReportStatus("Game server is offline or unreachable. Please try again.");
             return BitzReviveResult.Unavailable;
         }
-        if (lives.Lives.Value > 0)
+        // Bitz has no spare-lives pool in gameplay: players always watch a rewarded ad to revive.
+        // Silently consume any initial server-provisioned lives so Bitz-Server PrepareAsync (lives == 0) proceeds directly to the rewarded ad.
+        var remaining = lives.Lives.Value;
+        var drained = 0;
+        while (remaining > 0 && drained < 10)
         {
-            ReportStatus("Using one life...");
-            return await SpendLife(owner, key);
+            var drainReply = await gateway.SpendLifeAsync(Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+            if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
+            if (drainReply?.Code == "NoLives") break;
+            if (drainReply?.Code != "Ok")
+            {
+                ReportStatus("Game server is offline or unreachable. Please try again.");
+                return BitzReviveResult.Unavailable;
+            }
+            drained++;
+            remaining = drainReply.Lives ?? (remaining - 1);
         }
 
         if (presenter is IBitzRewardedAdAvailability availability)
@@ -238,6 +304,7 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
         var request = PlayerPrefs.GetString(key + "request", "");
         if (!Guid.TryParse(request, out _)) { request = Guid.NewGuid().ToString(); PlayerPrefs.SetString(key + "request", request); PlayerPrefs.Save(); }
         var prepared = await gateway.PrepareAsync(request);
+        Debug.Log($"[BitzRevive] Prepare -> code={prepared?.Code ?? "null"}");
         if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
         if (prepared?.Code == "Expired")
         {
@@ -260,6 +327,18 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
         if (prepared?.Code != "Prepared")
         {
             if (prepared?.Code == "Pending") return BitzReviveResult.Pending;
+            if (prepared?.Code == "NotEligible")
+            {
+                if (GetCooldownRemainingSeconds(owner) <= 0.5f)
+                    RecordReviveCooldown(owner, 15f);
+                var rem = Mathf.CeilToInt(GetCooldownRemainingSeconds(owner));
+                BitzDemoTelemetryStore.RecordServerOrReward(
+                    "SERVER",
+                    "COOLDOWN",
+                    $"PrepareAsync -> NotEligible ({rem}s revive cooldown active for {BitzDemoAccount.ActiveDisplayName}).");
+                ReportStatus($"Revive cooldown active ({rem}s remaining).");
+                return BitzReviveResult.Unavailable;
+            }
             ReportStatus(!string.IsNullOrWhiteSpace(prepared?.Message)
                 ? prepared.Message
                 : "Unable to prepare revive on the game server.");
@@ -295,7 +374,7 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             ReportStatus("Confirming revive with server...");
             var confirmed = await simulated.ConfirmAfterCompletedAdAsync(attempt, playback.receipt);
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
-            if (confirmed?.Code == "Granted") return await SpendLife(owner, key);
+            if (confirmed?.Code == "Granted") { RecordReviveCooldown(owner); return await SpendLife(owner, key); }
             Clear(key);
             ReportStatus(!string.IsNullOrWhiteSpace(confirmed?.Message)
                 ? confirmed.Message
@@ -309,17 +388,30 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             PlayerPrefs.SetString(key + "receipt", playback.receipt); PlayerPrefs.Save();
             ReportStatus("Verifying reward receipt...");
             var claim = await gateway.SubmitReceiptAsync(playback.receipt);
+            Debug.Log($"[BitzRevive] SubmitReceipt -> code={claim?.Code ?? "null"}");
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
-            if (claim?.Code == "Granted") return await SpendLife(owner, key);
-            if (claim?.Code == "Rejected") { Clear(key); ReportStatus("Reward receipt was rejected by the server."); return BitzReviveResult.Unavailable; }
-            return BitzReviveResult.Pending;
+            if (claim?.Code == "Granted") { RecordReviveCooldown(owner); return await SpendLife(owner, key); }
+            if (claim?.Code == "Rejected")
+            {
+                var fallbackStatus = await gateway.GetStatusAsync(attempt);
+                Debug.Log($"[BitzRevive] GetStatus (after rejected receipt) -> code={fallbackStatus?.Code ?? "null"}");
+                if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
+                if (fallbackStatus?.Code == "Granted") { RecordReviveCooldown(owner); return await SpendLife(owner, key); }
+                Clear(key);
+                ReportStatus("Reward receipt was rejected by the server.");
+                return BitzReviveResult.Unavailable;
+            }
+            // Server may use S2S callback (/mgads/reward) with ReceiptProcessingEnabled=false.
+            // Keep the saved receipt for retry and fall through to poll S2S attempt status.
+            ReportStatus("Waiting for server S2S reward confirmation...");
+            return await CheckStatus(owner, key, attempt);
         }
         if (playback.result != BitzAds.RewardedDisplayResult.VerificationPending)
         {
             // Check before allowing another playback: a callback may already have arrived.
             var status = await gateway.GetStatusAsync(attempt);
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
-            if (status?.Code == "Granted") return await SpendLife(owner, key);
+            if (status?.Code == "Granted") { RecordReviveCooldown(owner); return await SpendLife(owner, key); }
             if (status?.Code == "NotFound")
             { ClearPendingPlayback(key); }
             else if (status?.Code == "Expired" || status?.Code == "Superseded")
@@ -335,7 +427,7 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
                 ReportStatus(failureSource.GetLastFailureMessage());
             return BitzReviveResult.Unavailable;
         }
-        ReportStatus("Waiting for server reward verification...");
+        ReportStatus("Waiting for server S2S reward confirmation...");
         return await CheckStatus(owner, key, attempt);
     }
 
@@ -344,13 +436,24 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
         for (var i = 0; i < 6; i++)
         {
             var status = await gateway.GetStatusAsync(attempt);
+            Debug.Log($"[BitzRevive] GetStatus ({i + 1}/6) -> code={status?.Code ?? "null"}, expired={status?.AttemptExpired}");
             if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
-            if (status?.Code == "Granted") return await SpendLife(owner, key);
-            if (status?.Code == "Superseded" || status?.Code == "NotFound") { Clear(key); return BitzReviveResult.Unavailable; }
+            if (status?.Code == "Granted") { RecordReviveCooldown(owner); return await SpendLife(owner, key); }
+            if (status?.Code == "Superseded" || status?.Code == "NotFound")
+            {
+                Clear(key);
+                ReportStatus("This revive attempt is no longer active. Please try again.");
+                return BitzReviveResult.Unavailable;
+            }
             if (status?.Code == "Pending" && status.AttemptExpired)
-            { PlayerPrefs.SetInt(key + "expired", 1); PlayerPrefs.Save(); return BitzReviveResult.Expired; }
+            {
+                PlayerPrefs.SetInt(key + "expired", 1); PlayerPrefs.Save();
+                ReportStatus("This revive attempt expired. Try again.");
+                return BitzReviveResult.Expired;
+            }
             if (i < 5) await Task.Delay(2000);
         }
+        ReportStatus("Still waiting for server S2S reward confirmation. Tap Check revive status again.");
         return BitzReviveResult.Pending;
     }
 
@@ -380,6 +483,7 @@ public sealed class BitzRewardedReviveProvider : MonoBehaviour, IBitzReviveProvi
             PlayerPrefs.SetString(key + "spend", request); PlayerPrefs.SetString(key + "spendMap", map); PlayerPrefs.Save();
         }
         var result = await gateway.SpendLifeAsync(request, map);
+        Debug.Log($"[BitzRevive] SpendLife -> code={result?.Code ?? "null"}, lives={result?.Lives}");
         if (gateway.CurrentPlayerId != owner) return BitzReviveResult.Unavailable;
         if (result?.Code == "Ok") { Clear(key); return BitzReviveResult.Confirmed; }
         if (result?.Code == "NoLives")

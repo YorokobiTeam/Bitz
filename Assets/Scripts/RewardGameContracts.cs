@@ -16,6 +16,7 @@ public interface IBitzRewardGameV1 : IService<IBitzRewardGameV1>
 
 [MessagePackObject(true)] public sealed class RewardGameRequest
 {
+    public string DeviceHash { get; set; } = "";
     public string AccessToken { get; set; } = "";
     public string RequestId { get; set; } = "";
     public string MapId { get; set; } = "";

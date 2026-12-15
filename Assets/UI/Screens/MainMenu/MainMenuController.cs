@@ -31,7 +31,20 @@ public class MainMenuController : MonoBehaviour
     private Button openFileButton;
     private bool importingMap;
     private List<MapMetadataObject> mapMetadataObjects;
-    private VisualElement privacyDialog;
+
+    // Account Switcher stripe UI
+    private VisualElement accountBackdrop;
+    private Button accountStripeHeader;
+    private Label accountActiveName;
+    private Label accountChevron;
+    private VisualElement accountDropdown;
+    private ScrollView accountOptionList;
+    private VisualElement addAccountRow;
+    private TextField newAccountInput;
+    private Button confirmAddAccountBtn;
+    private Button addAccountToggleBtn;
+    private Button newGuestBtn;
+    private bool accountDropdownOpen;
 
 
     public AudioImporter audioImporter;
@@ -67,20 +80,23 @@ public class MainMenuController : MonoBehaviour
 
 
         buttons.AddRange(menuPanelRoot.Children());
-        ui.rootVisualElement.Q<Button>("AdPrivacy").clicked += ShowAdPrivacy;
-        if (!BitzAds.HasAdvertisingChoice) ShowAdPrivacy();
 
         this.openFileButton = menuPanelRoot.Q<Button>("OpenMap");
         openFileButton.clicked += OpenFileButton_clicked;
+
+        InitializeAccountSwitcher();
 
         ui.rootVisualElement.RegisterCallback<NavigationMoveEvent>(HandleNavigation);
         this.audioImporter = FileUtils.EnsurePlatformAudioImporter(this, this.audioImporter);
         await FileUtils.EnsureBundledMapsInstalledAsync(this.audioImporter);
         await ReloadMaps();
         RelinkClasses();
+        if (defaultBackground != null)
+        {
+            root.style.backgroundImage = defaultBackground;
+        }
         if (this.mapMetadataObjects.Count > 0)
         {
-            root.style.backgroundImage = mapMetadataObjects[0].backgroundArtwork;
             sound.PlayMusic(await FileUtils.LoadAudio(Path.Join(Constants.APPLICATION_DATA,
                 mapMetadataObjects[rightPanelCurrentIndex].mapData.identifier,
                 mapMetadataObjects[rightPanelCurrentIndex].mapData.musicFileName),
@@ -88,7 +104,6 @@ public class MainMenuController : MonoBehaviour
         }
         else
         {
-            root.style.backgroundImage = defaultBackground;
             sound.PlayMusic(defaultMusic);
         }
 
@@ -165,7 +180,7 @@ public class MainMenuController : MonoBehaviour
 
     private async void HandleNavigation(NavigationMoveEvent e)
     {
-        if (privacyDialog != null) return;
+        if (accountDropdownOpen) return;
         bool shouldPlaySound = false;
 
         switch (e.direction)
@@ -212,79 +227,12 @@ public class MainMenuController : MonoBehaviour
         if (isLeft) buttons[leftPanelCurrentIndex].Focus();
         else
         {
-
             maps[rightPanelCurrentIndex].Focus();
-            // Fade the bg img
-            LeanTween.value(gameObject, (val) =>
-            {
-                root.style.unityBackgroundImageTintColor = new Color(1, 1, 1, val);
-            }, 1, 0, backgroundFadeTime).setOnComplete(() =>
-            {
-                root.style.backgroundImage = mapMetadataObjects[rightPanelCurrentIndex].backgroundArtwork;
-                LeanTween.value(gameObject, (val) =>
-                {
-                    root.style.unityBackgroundImageTintColor = new Color(1, 1, 1, val);
-                }, 0, 1, backgroundFadeTime);
-            });
-
-
             sound.PlayMusic(await FileUtils.LoadAudio(Path.Join(Constants.APPLICATION_DATA, mapMetadataObjects[rightPanelCurrentIndex].mapData.identifier, mapMetadataObjects[rightPanelCurrentIndex].mapData.musicFileName), audioImporter));
         }
         RelinkClasses();
 
 
-    }
-
-    private void ShowAdPrivacy()
-    {
-        if (privacyDialog != null) return;
-        root.SetEnabled(false);
-        privacyDialog = new VisualElement();
-        privacyDialog.style.position = Position.Absolute;
-        privacyDialog.style.left = 0;
-        privacyDialog.style.right = 0;
-        privacyDialog.style.top = 0;
-        privacyDialog.style.bottom = 0;
-        privacyDialog.style.backgroundColor = new Color(0, 0, 0, 0.85f);
-        privacyDialog.style.alignItems = Align.Center;
-        privacyDialog.style.justifyContent = Justify.Center;
-        privacyDialog.RegisterCallback<NavigationMoveEvent>(evt => evt.StopPropagation());
-
-        var panel = new VisualElement();
-        panel.style.width = Length.Percent(85);
-        panel.style.maxWidth = 620;
-        panel.style.paddingLeft = 24;
-        panel.style.paddingRight = 24;
-        panel.style.paddingTop = 24;
-        panel.style.paddingBottom = 24;
-        panel.style.backgroundColor = new Color(0.1f, 0.1f, 0.14f, 1);
-        var title = new Label("Sandbox ad privacy");
-        title.style.fontSize = 24;
-        title.style.color = Color.white;
-        title.style.whiteSpace = WhiteSpace.Normal;
-        var explanation = new Label("Bitz can request sandbox test ads from mGAds. Ad requests may include device and advertising information. You can continue without ads and change this choice here at any time.");
-        explanation.style.whiteSpace = WhiteSpace.Normal;
-        explanation.style.color = Color.white;
-        explanation.style.marginTop = 12;
-        explanation.style.marginBottom = 16;
-        panel.Add(title);
-        panel.Add(explanation);
-        var allow = new Button(() => SaveAdPrivacy(true)) { text = "Allow sandbox ads" };
-        var decline = new Button(() => SaveAdPrivacy(false)) { text = "Continue without ads" };
-        panel.Add(allow);
-        panel.Add(decline);
-        privacyDialog.Add(panel);
-        ui.rootVisualElement.Add(privacyDialog);
-        decline.Focus();
-    }
-
-    private void SaveAdPrivacy(bool allowed)
-    {
-        BitzAds.SetAdvertisingAllowed(allowed);
-        privacyDialog.RemoveFromHierarchy();
-        privacyDialog = null;
-        root.SetEnabled(true);
-        ui.rootVisualElement.Q<Button>("AdPrivacy").Focus();
     }
 
     private void RelinkClasses(InteractionSrc interactionSrc = InteractionSrc.None)
@@ -330,6 +278,196 @@ public class MainMenuController : MonoBehaviour
 
 
 
+
+    private void OnDestroy()
+    {
+        BitzDemoAccount.AccountChanged -= HandleAccountChanged;
+    }
+
+    private void InitializeAccountSwitcher()
+    {
+        if (ui == null || ui.rootVisualElement == null) return;
+        var docRoot = ui.rootVisualElement;
+
+        accountBackdrop = docRoot.Q<VisualElement>("AccountBackdrop");
+        accountStripeHeader = docRoot.Q<Button>("AccountStripeHeader");
+        accountActiveName = docRoot.Q<Label>("AccountActiveName");
+        accountChevron = docRoot.Q<Label>("AccountChevron");
+        accountDropdown = docRoot.Q<VisualElement>("AccountDropdown");
+        accountOptionList = docRoot.Q<ScrollView>("AccountOptionList");
+        addAccountRow = docRoot.Q<VisualElement>("AddAccountRow");
+        newAccountInput = docRoot.Q<TextField>("NewAccountInput");
+        confirmAddAccountBtn = docRoot.Q<Button>("ConfirmAddAccountBtn");
+        addAccountToggleBtn = docRoot.Q<Button>("AddAccountToggleBtn");
+        newGuestBtn = docRoot.Q<Button>("NewGuestBtn");
+
+        if (accountStripeHeader == null) return;
+
+        accountStripeHeader.clicked += ToggleAccountDropdown;
+        if (accountBackdrop != null)
+        {
+            accountBackdrop.RegisterCallback<PointerDownEvent>(_ => SetAccountDropdownOpen(false));
+        }
+        if (addAccountToggleBtn != null)
+        {
+            addAccountToggleBtn.clicked += ToggleAddAccountRow;
+        }
+        if (confirmAddAccountBtn != null)
+        {
+            confirmAddAccountBtn.clicked += SubmitNewAccount;
+        }
+        if (newAccountInput != null)
+        {
+            newAccountInput.RegisterCallback<KeyDownEvent>(evt =>
+            {
+                if (evt.keyCode == KeyCode.Return || evt.keyCode == KeyCode.KeypadEnter)
+                {
+                    SubmitNewAccount();
+                    evt.StopPropagation();
+                }
+                else if (evt.keyCode == KeyCode.Escape)
+                {
+                    SetAccountDropdownOpen(false);
+                    evt.StopPropagation();
+                }
+            });
+        }
+        if (newGuestBtn != null)
+        {
+            newGuestBtn.clicked += () =>
+            {
+                PlayUiSfx();
+                BitzDemoAccount.SwitchToNewGuest();
+                SetAccountDropdownOpen(false);
+            };
+        }
+
+        BitzDemoAccount.AccountChanged += HandleAccountChanged;
+        RefreshAccountHeaderAndList();
+    }
+
+    private void HandleAccountChanged(string _)
+    {
+        if (this == null) return;
+        RefreshAccountHeaderAndList();
+    }
+
+    private void ToggleAccountDropdown()
+    {
+        PlayUiSfx();
+        SetAccountDropdownOpen(!accountDropdownOpen);
+    }
+
+    private void SetAccountDropdownOpen(bool open)
+    {
+        accountDropdownOpen = open;
+        if (accountDropdown != null)
+        {
+            if (open)
+            {
+                RefreshAccountHeaderAndList();
+                accountDropdown.RemoveFromClassList("account-dropdown-closed");
+            }
+            else
+            {
+                accountDropdown.AddToClassList("account-dropdown-closed");
+                addAccountRow?.AddToClassList("account-hidden");
+            }
+        }
+        if (accountBackdrop != null)
+        {
+            if (open) accountBackdrop.RemoveFromClassList("account-hidden");
+            else accountBackdrop.AddToClassList("account-hidden");
+        }
+        if (accountChevron != null)
+        {
+            accountChevron.text = open ? "^" : "v";
+        }
+    }
+
+    private void ToggleAddAccountRow()
+    {
+        if (addAccountRow == null) return;
+        PlayUiSfx();
+        var isHidden = addAccountRow.ClassListContains("account-hidden");
+        if (isHidden)
+        {
+            addAccountRow.RemoveFromClassList("account-hidden");
+            if (newAccountInput != null)
+            {
+                newAccountInput.value = "";
+                newAccountInput.Focus();
+            }
+        }
+        else
+        {
+            addAccountRow.AddToClassList("account-hidden");
+        }
+    }
+
+    private void SubmitNewAccount()
+    {
+        if (newAccountInput == null) return;
+        var raw = newAccountInput.value;
+        if (string.IsNullOrWhiteSpace(raw)) return;
+        PlayUiSfx();
+        if (BitzDemoAccount.AddAndSwitchAccount(raw))
+        {
+            newAccountInput.value = "";
+            addAccountRow?.AddToClassList("account-hidden");
+            SetAccountDropdownOpen(false);
+        }
+    }
+
+    private void RefreshAccountHeaderAndList()
+    {
+        if (accountActiveName != null)
+            accountActiveName.text = BitzDemoAccount.ActiveDisplayName;
+
+        if (accountOptionList == null) return;
+        accountOptionList.Clear();
+
+        var active = BitzDemoAccount.ActiveAccountName;
+        var accounts = BitzDemoAccount.SavedAccounts;
+        for (var i = 0; i < accounts.Count; i++)
+        {
+            var accountId = accounts[i];
+            var isCurrent = string.Equals(accountId, active, StringComparison.OrdinalIgnoreCase);
+
+            var row = new Button
+            {
+                focusable = false
+            };
+            row.AddToClassList("account-option-row");
+            if (isCurrent) row.AddToClassList("account-option-row-active");
+
+            var nameLabel = new Label(BitzDemoAccount.FormatDisplayName(accountId));
+            nameLabel.AddToClassList("account-option-name");
+
+            var tagLabel = new Label(isCurrent ? "ACTIVE" : "SWITCH");
+            tagLabel.AddToClassList("account-option-tag");
+            if (isCurrent) tagLabel.AddToClassList("account-option-tag-active");
+
+            row.Add(nameLabel);
+            row.Add(tagLabel);
+
+            row.clicked += () =>
+            {
+                PlayUiSfx();
+                BitzDemoAccount.SwitchAccount(accountId);
+                SetAccountDropdownOpen(false);
+            };
+            accountOptionList.Add(row);
+        }
+    }
+
+    private void PlayUiSfx()
+    {
+        if (sound != null && navigateSfx != null)
+        {
+            sound.PlaySfx(navigateSfx);
+        }
+    }
 
     enum InteractionSrc
     {

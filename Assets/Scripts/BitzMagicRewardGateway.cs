@@ -1,19 +1,17 @@
 using System;
-using System.Text;
 using System.Threading.Tasks;
 using Bitz_Server;
 using Cysharp.Net.Http;
 using Grpc.Net.Client;
 using MagicOnion.Client;
 using UnityEngine;
-using UnityEngine.Networking;
 
 [MagicOnionClientGeneration(typeof(IBitzRewardGameV1))]
 public partial class BitzRewardClientGeneration { }
 
 /// <summary>
-/// Production TCP/HTTPS gateway to Bitz-Server (MagicOnion HTTP/2 for lives & rewarded revives,
-/// plus automatic no-login guest session bootstrap via <c>POST /guest/session</c>).
+/// Production HTTPS/gRPC gateway to Bitz-Server (MagicOnion HTTP/2 for lives & rewarded revives,
+/// using persistent high-entropy device-hash identity matching Bitz-Server DeviceIdentityVerifier).
 /// </summary>
 public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignInGateway, IDisposable
 {
@@ -25,32 +23,33 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         public string rootCertificateResource;
     }
 
-    [Serializable]
-    private sealed class GuestSessionReply
-    {
-        public string playerId;
-        public string accessToken;
-    }
-
     private readonly GrpcChannel channel;
     private readonly IBitzRewardGameV1 client;
-    private readonly string httpOrigin;
-    private readonly string guestPrefsPrefix;
 
-    private string guestPlayerId;
-    private string guestAccessToken;
-    private Task<bool> signInInFlight;
-
+    public string ServerUrl { get; }
     public string LastConnectionError { get; private set; }
 
-    private BitzMagicRewardGateway(GrpcChannel channel, string httpOrigin)
+    private BitzMagicRewardGateway(GrpcChannel channel, string serverUrl)
     {
         this.channel = channel;
-        this.httpOrigin = httpOrigin.TrimEnd('/');
+        ServerUrl = serverUrl;
         client = MagicOnionClient.Create<IBitzRewardGameV1>(channel);
-        guestPrefsPrefix = "bitz.guest.v1." + this.httpOrigin + ".";
-        guestPlayerId = PlayerPrefs.GetString(guestPrefsPrefix + "playerId", "");
-        guestAccessToken = PlayerPrefs.GetString(guestPrefsPrefix + "token", "");
+    }
+
+    public static bool TryGetHostedServerUrl(out string url)
+    {
+        url = null;
+        var asset = Resources.Load<TextAsset>("BitzRewardServerConfig");
+        if (asset == null) return false;
+        try
+        {
+            var config = JsonUtility.FromJson<Config>(asset.text);
+            if (config == null || !TryParseHttpsOrigin(config.serverUrl, out var uri)) return false;
+            if (uri.IsLoopback) return false;
+            url = uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
+            return true;
+        }
+        catch (Exception) { return false; }
     }
 
     public static BitzMagicRewardGateway CreateIfConfigured()
@@ -61,14 +60,10 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         {
             var config = JsonUtility.FromJson<Config>(asset.text);
             if (config == null || !TryParseHttpsOrigin(config.serverUrl, out var uri)) return null;
-
-            var httpOrigin = uri.GetLeftPart(UriPartial.Authority);
-            if (!string.IsNullOrWhiteSpace(config.httpUrl))
-            {
-                if (!TryParseHttpsOrigin(config.httpUrl, out var httpUri)) return null;
-                httpOrigin = httpUri.GetLeftPart(UriPartial.Authority);
-            }
-
+#if UNITY_EDITOR || DEVELOPMENT_BUILD
+            // Local dev runs Bitz-Server in demo HTTP mode (localhost:5030) rather than the legacy HTTPS localhost:5032 port.
+            if (uri.IsLoopback && BitzLocalServerClient.Shared != null) return null;
+#endif
             var handler = new YetAnotherHttpHandler();
             if (!string.IsNullOrWhiteSpace(config.rootCertificateResource))
             {
@@ -78,40 +73,14 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
             }
             return new BitzMagicRewardGateway(
                 GrpcChannel.ForAddress(uri, new GrpcChannelOptions { HttpHandler = handler, DisposeHttpClient = true }),
-                httpOrigin);
+                uri.GetLeftPart(UriPartial.Authority).TrimEnd('/'));
         }
         catch (Exception) { return null; }
     }
 
-    public string CurrentPlayerId
-    {
-        get
-        {
-            var supaId = TryGetSupabaseUserId();
-            if (!string.IsNullOrWhiteSpace(supaId)) return supaId;
-            return string.IsNullOrWhiteSpace(guestPlayerId) ? null : guestPlayerId;
-        }
-    }
+    public string CurrentPlayerId => BitzDemoAccount.ActivePlayerId;
 
-    private string AccessToken
-    {
-        get
-        {
-            var supaToken = TryGetSupabaseAccessToken();
-            if (!string.IsNullOrWhiteSpace(supaToken)) return supaToken;
-            return guestAccessToken ?? "";
-        }
-    }
-
-    public Task<bool> EnsureSignedInAsync()
-    {
-        if (!string.IsNullOrWhiteSpace(CurrentPlayerId) && !string.IsNullOrWhiteSpace(AccessToken))
-            return Task.FromResult(true);
-        if (signInInFlight != null && !signInInFlight.IsCompleted)
-            return signInInFlight;
-        signInInFlight = AcquireGuestSessionAsync();
-        return signInInFlight;
-    }
+    public Task<bool> EnsureSignedInAsync() => Task.FromResult(!string.IsNullOrEmpty(BitzDemoAccount.ActiveDeviceHash));
 
     public async Task<BitzRewardReply> GetLivesAsync()
     {
@@ -119,7 +88,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .GetLivesAsync(new RewardGameRequest { AccessToken = AccessToken });
+                .GetLivesAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -131,7 +100,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .StartAsync(new RewardGameRequest { AccessToken = AccessToken, RequestId = requestId, MapId = mapId });
+                .StartAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, RequestId = requestId, MapId = mapId });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -143,7 +112,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .PrepareAsync(new RewardGameRequest { AccessToken = AccessToken, RequestId = requestId });
+                .PrepareAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, RequestId = requestId });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -155,7 +124,7 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .GetRewardStatusAsync(new RewardGameRequest { AccessToken = AccessToken, AttemptId = attemptId });
+                .GetRewardStatusAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, AttemptId = attemptId });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
@@ -167,74 +136,56 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
         try
         {
             var response = await client.WithDeadline(DateTime.UtcNow.AddSeconds(12))
-                .SubmitReceiptAsync(new RewardGameRequest { AccessToken = AccessToken, Receipt = receipt });
+                .SubmitReceiptAsync(new RewardGameRequest { DeviceHash = BitzDemoAccount.ActiveDeviceHash, Receipt = receipt });
             return HandleReply(response);
         }
         catch (Exception e) { return NetworkFailureReply(e); }
     }
 
-    private async Task<bool> AcquireGuestSessionAsync()
+    /// <summary>
+    /// Demo helper: drains remaining server lives down to 0 via standard StartAsync calls so the
+    /// Rewarded S2S revive flow can be triggered immediately without needing custom server endpoints.
+    /// </summary>
+    public async Task<BitzRewardReply> DrainLivesToZeroAsync()
     {
-        LastConnectionError = null;
-        try
+        var current = await GetLivesAsync();
+        if (current == null || current.Code != "Ok" || !current.Lives.HasValue)
+            return current ?? UnavailableReply();
+
+        var remaining = current.Lives.Value;
+        var spent = 0;
+        var last = current;
+        while (remaining > 0 && spent < 10)
         {
-            using var req = new UnityWebRequest(httpOrigin + "/guest/session", UnityWebRequest.kHttpVerbPOST);
-            req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes("{}"));
-            req.downloadHandler = new DownloadHandlerBuffer();
-            req.SetRequestHeader("Content-Type", "application/json");
-            req.timeout = 10;
-
-            var op = req.SendWebRequest();
-            var completion = new TaskCompletionSource<bool>();
-            op.completed += _ => completion.TrySetResult(true);
-            await completion.Task;
-
-            if (req.result != UnityWebRequest.Result.Success)
+            last = await SpendLifeAsync(Guid.NewGuid().ToString(), Guid.NewGuid().ToString());
+            if (last == null) return UnavailableReply();
+            if (last.Code == "NoLives")
             {
-                LastConnectionError = $"Could not reach reward server (HTTP {req.responseCode}).";
-                return false;
+                last.Lives = 0;
+                break;
             }
-
-            var reply = JsonUtility.FromJson<GuestSessionReply>(req.downloadHandler.text);
-            if (reply == null || string.IsNullOrWhiteSpace(reply.playerId) || string.IsNullOrWhiteSpace(reply.accessToken))
-            {
-                LastConnectionError = "Reward server returned an invalid guest session.";
-                return false;
-            }
-
-            guestPlayerId = reply.playerId.Trim();
-            guestAccessToken = reply.accessToken.Trim();
-            PlayerPrefs.SetString(guestPrefsPrefix + "playerId", guestPlayerId);
-            PlayerPrefs.SetString(guestPrefsPrefix + "token", guestAccessToken);
-            PlayerPrefs.Save();
-            return true;
+            if (last.Code != "Ok") break;
+            spent++;
+            remaining = last.Lives ?? (remaining - 1);
         }
-        catch (Exception e)
-        {
-            LastConnectionError = "Guest session error: " + e.Message;
-            return false;
-        }
+
+        BitzDemoTelemetryStore.RecordServerOrReward(
+            "SERVER",
+            "DRAIN LIVES",
+            $"Spent {spent} life(s) for {BitzDemoAccount.ActiveDisplayName} -> Lives={last.Lives?.ToString() ?? "?"}");
+        return last;
     }
 
     private BitzRewardReply HandleReply(RewardGameReply result)
     {
         if (result == null) return UnavailableReply();
-        if (string.Equals(result.Code, "Unauthorized", StringComparison.OrdinalIgnoreCase) &&
-            string.IsNullOrWhiteSpace(TryGetSupabaseAccessToken()))
-        {
-            // Clear stale/rotated guest token so the next call transparently acquires a fresh one.
-            guestPlayerId = "";
-            guestAccessToken = "";
-            PlayerPrefs.DeleteKey(guestPrefsPrefix + "playerId");
-            PlayerPrefs.DeleteKey(guestPrefsPrefix + "token");
-            PlayerPrefs.Save();
-        }
-        return Convert(result);
+        return ConvertReply(result);
     }
 
     private BitzRewardReply NetworkFailureReply(Exception e)
     {
         LastConnectionError = "Reward server unreachable: " + e.Message;
+        Debug.LogWarning("[BitzReward] gRPC call failed: " + e.GetType().Name + " - " + e.Message);
         return UnavailableReply();
     }
 
@@ -256,28 +207,24 @@ public sealed class BitzMagicRewardGateway : IBitzRewardGateway, IBitzAutoSignIn
                string.IsNullOrEmpty(uri.Fragment);
     }
 
-    private static string TryGetSupabaseUserId()
+    private static BitzRewardReply ConvertReply(RewardGameReply result)
     {
-        try { return SupabaseProvider.GetInstance()?.Auth?.CurrentSession?.User?.Id; }
-        catch (Exception) { return null; }
+        var code = result.Code;
+        if (string.IsNullOrWhiteSpace(code) || string.Equals(code, "unavailable", StringComparison.OrdinalIgnoreCase))
+            code = "Unavailable";
+        else if (string.Equals(code, "InvalidReceipt", StringComparison.OrdinalIgnoreCase))
+            code = "Rejected";
+        return new BitzRewardReply
+        {
+            Code = code,
+            AttemptId = result.AttemptId,
+            CustomData = result.CustomData,
+            AppId = result.AppId,
+            AdUnitId = result.AdUnitId,
+            AttemptExpired = result.AttemptExpired,
+            Lives = result.Lives
+        };
     }
-
-    private static string TryGetSupabaseAccessToken()
-    {
-        try { return SupabaseProvider.GetInstance()?.Auth?.CurrentSession?.AccessToken; }
-        catch (Exception) { return null; }
-    }
-
-    private static BitzRewardReply Convert(RewardGameReply result) => new BitzRewardReply
-    {
-        Code = result.Code,
-        AttemptId = result.AttemptId,
-        CustomData = result.CustomData,
-        AppId = result.AppId,
-        AdUnitId = result.AdUnitId,
-        AttemptExpired = result.AttemptExpired,
-        Lives = result.Lives
-    };
 
     public void Dispose() => channel.Dispose();
 }

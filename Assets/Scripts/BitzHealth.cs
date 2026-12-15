@@ -25,6 +25,7 @@ public sealed class BitzHealth : MonoBehaviour
 {
     [SerializeField, Min(1)] private int maxHealth = 5;
     [SerializeField, Min(1)] private int damagePerMiss = 1;
+    public static BitzHealth ActiveInstance { get; private set; }
     public int Current { get; private set; }
     public int Maximum => maxHealth;
     public bool IsDead => Current <= 0;
@@ -38,14 +39,20 @@ public sealed class BitzHealth : MonoBehaviour
     private Text statusText;
     private GameObject deathPanel;
     private Button reviveButton;
+    private Button restartButton;
     private Button backToMenuButton;
     private Text reviveButtonText;
+    private Image cooldownBarBg;
+    private Image cooldownBarFill;
     private bool reviveInProgress;
     private bool leavingToMenu;
     private bool optionLoading;
+    private bool waitingForCooldown;
+    private BitzReviveOption currentOption = BitzReviveOption.WatchAd;
 
     private void Awake()
     {
+        ActiveInstance = this;
         maxHealth = Mathf.Max(1, maxHealth);
         damagePerMiss = Mathf.Max(1, damagePerMiss);
         Current = maxHealth;
@@ -55,8 +62,25 @@ public sealed class BitzHealth : MonoBehaviour
 
     private void OnDestroy()
     {
+        if (ActiveInstance == this) ActiveInstance = null;
         if (statusSource != null) statusSource.StatusChanged -= HandleProviderStatus;
         statusSource = null;
+    }
+
+    private void Update()
+    {
+        if (!IsDead || !waitingForCooldown || reviveInProgress || optionLoading) return;
+        UpdateCooldownVisual();
+    }
+
+    /// <summary>Demo helper: immediately drains gameplay HP to 0 so the real OUT OF HP revive overlay appears.</summary>
+    public void TriggerDemoDeath()
+    {
+        if (IsDead) return;
+        Current = 0;
+        RefreshUi();
+        Died?.Invoke();
+        RefreshOption();
     }
 
     public void SetReviveProvider(IBitzReviveProvider provider)
@@ -98,9 +122,17 @@ public sealed class BitzHealth : MonoBehaviour
                 if (!IsDead) return;
                 if (result == BitzReviveResult.Confirmed)
                 {
+                    waitingForCooldown = false;
                     Current = maxHealth;
                     RefreshUi();
                     Revived?.Invoke();
+                    return;
+                }
+                if (BitzRewardedReviveProvider.GetCooldownRemainingSeconds(BitzDemoAccount.ActivePlayerId) > 0.1f &&
+                    currentOption == BitzReviveOption.WatchAd)
+                {
+                    waitingForCooldown = true;
+                    UpdateCooldownVisual();
                     return;
                 }
                 var detail = statusSource?.LastStatusMessage;
@@ -136,6 +168,14 @@ public sealed class BitzHealth : MonoBehaviour
             {
                 if (this == null || !IsDead || reviveProvider != expectedProvider) return;
                 optionLoading = false;
+                currentOption = option;
+                waitingForCooldown = option == BitzReviveOption.WatchAd &&
+                                     BitzRewardedReviveProvider.GetCooldownRemainingSeconds(BitzDemoAccount.ActivePlayerId) > 0.1f;
+                if (waitingForCooldown)
+                {
+                    UpdateCooldownVisual();
+                    return;
+                }
                 reviveButtonText.text = option == BitzReviveOption.UseLife ? "Use one life" : option == BitzReviveOption.CheckPending ? "Check revive status" : option == BitzReviveOption.StartNew ? "Start a new ad" : "Watch ad to revive";
                 var detail = statusSource?.LastStatusMessage;
                 statusText.text = !string.IsNullOrEmpty(detail) ? detail :
@@ -154,6 +194,31 @@ public sealed class BitzHealth : MonoBehaviour
         }
     }
 
+    private void UpdateCooldownVisual()
+    {
+        var remaining = BitzRewardedReviveProvider.GetCooldownRemainingSeconds(BitzDemoAccount.ActivePlayerId);
+        if (remaining <= 0.05f)
+        {
+            waitingForCooldown = false;
+            if (cooldownBarBg != null) cooldownBarBg.gameObject.SetActive(false);
+            if (reviveButtonText != null) reviveButtonText.text = "Watch ad to revive";
+            if (statusText != null) statusText.text = "Watch a rewarded ad to revive.";
+            RefreshUi();
+            return;
+        }
+
+        var secs = Mathf.CeilToInt(remaining);
+        var ratio = Mathf.Clamp01(remaining / BitzRewardedReviveProvider.ReviveCooldownSeconds);
+        if (reviveButtonText != null) reviveButtonText.text = $"Watch ad in {secs}s";
+        if (statusText != null) statusText.text = $"You just revived! Next ad revive ready in {secs}s...";
+        if (cooldownBarBg != null && cooldownBarFill != null)
+        {
+            cooldownBarBg.gameObject.SetActive(true);
+            cooldownBarFill.rectTransform.anchorMax = new Vector2(ratio, 1f);
+        }
+        RefreshUi();
+    }
+
     private void RefreshUi()
     {
         if (barFill == null) return;
@@ -163,7 +228,9 @@ public sealed class BitzHealth : MonoBehaviour
         barFill.color = Color.Lerp(new Color(0.94f, 0.23f, 0.25f), new Color(0.26f, 0.86f, 0.54f), fraction);
         hpText.text = $"HP {Current} / {maxHealth}";
         deathPanel.SetActive(IsDead);
-        reviveButton.interactable = IsDead && !leavingToMenu && reviveProvider != null && !reviveInProgress && !optionLoading;
+        if (cooldownBarBg != null && !waitingForCooldown) cooldownBarBg.gameObject.SetActive(false);
+        reviveButton.interactable = IsDead && !leavingToMenu && reviveProvider != null && !reviveInProgress && !optionLoading && !waitingForCooldown;
+        if (restartButton != null) restartButton.interactable = IsDead && !leavingToMenu && !reviveInProgress && !BitzAds.IsShowing;
         if (backToMenuButton != null) backToMenuButton.interactable = IsDead && !leavingToMenu && !reviveInProgress && !BitzAds.IsShowing;
         if (IsDead && reviveProvider == null) statusText.text = "Ad revive is not connected yet.";
     }
@@ -186,15 +253,32 @@ public sealed class BitzHealth : MonoBehaviour
         var veil = MakeImage("Death overlay", root.transform, new Color(0.02f, 0.02f, 0.05f, 0.8f));
         Stretch(veil.rectTransform, 0); deathPanel = veil.gameObject;
         var panel = MakeImage("Death panel", veil.transform, new Color(0.12f, 0.13f, 0.18f, 1));
-        SetRect(panel.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), Vector2.zero, new Vector2(600, 350), new Vector2(.5f, .5f));
+        SetRect(panel.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), Vector2.zero, new Vector2(680, 470), new Vector2(.5f, .5f));
         var title = MakeText("Death title", panel.transform, 36, TextAnchor.MiddleCenter); title.text = "OUT OF HP";
-        SetRect(title.rectTransform, new Vector2(.5f, 1), new Vector2(.5f, 1), new Vector2(0, -32), new Vector2(520, 55), new Vector2(.5f, 1));
-        statusText = MakeText("Revive status", panel.transform, 22, TextAnchor.MiddleCenter);
+        SetRect(title.rectTransform, new Vector2(.5f, 1), new Vector2(.5f, 1), new Vector2(0, -26), new Vector2(600, 52), new Vector2(.5f, 1));
+        statusText = MakeText("Revive status", panel.transform, 19, TextAnchor.MiddleCenter);
         statusText.text = "Watch a rewarded ad to revive.";
-        SetRect(statusText.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), new Vector2(0, 30), new Vector2(530, 80), new Vector2(.5f, .5f));
-        reviveButton = MakeButton("Watch ad to revive", panel.transform, new Vector2(0, -62), RequestRevive);
+        SetRect(statusText.rectTransform, new Vector2(.5f, .5f), new Vector2(.5f, .5f), new Vector2(0, 74), new Vector2(620, 120), new Vector2(.5f, .5f));
+        reviveButton = MakeButton("Watch ad to revive", panel.transform, new Vector2(0, -34), RequestRevive);
         reviveButtonText = reviveButton.GetComponentInChildren<Text>();
-        backToMenuButton = MakeButton("Back to menu", panel.transform, new Vector2(0, -138), ReturnToMenu);
+        cooldownBarBg = MakeImage("Cooldown bar bg", reviveButton.transform, new Color(0.06f, 0.08f, 0.12f, 0.9f));
+        cooldownBarBg.raycastTarget = false;
+        SetRect(cooldownBarBg.rectTransform, new Vector2(0f, 0f), new Vector2(1f, 0f), Vector2.zero, new Vector2(0f, 7f), new Vector2(0.5f, 0f));
+        cooldownBarFill = MakeImage("Cooldown bar fill", cooldownBarBg.transform, new Color(1f, 0.84f, 0f, 1f));
+        cooldownBarFill.raycastTarget = false;
+        Stretch(cooldownBarFill.rectTransform, 0f);
+        cooldownBarBg.gameObject.SetActive(false);
+        restartButton = MakeButton("Restart", panel.transform, new Vector2(0, -104), RestartSong);
+        backToMenuButton = MakeButton("Back to menu", panel.transform, new Vector2(0, -174), ReturnToMenu);
+    }
+
+    private void RestartSong()
+    {
+        if (leavingToMenu || reviveInProgress || BitzAds.IsShowing) return;
+        leavingToMenu = true;
+        RefreshUi();
+        Time.timeScale = 1f;
+        BitzAds.ShowInterstitialThen(() => SceneManager.LoadScene("BitzPlayer"));
     }
 
     private void ReturnToMenu()

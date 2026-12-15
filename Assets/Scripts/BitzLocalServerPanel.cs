@@ -1,11 +1,12 @@
 using System;
 using UnityEngine;
 
-/// <summary>Optional local testing panel. Hidden by default; toggle with F1 or a four-finger tap.</summary>
+/// <summary>Optional diagnostics panel for Bitz-Server (hosted gRPC or local /demo/*). Hidden by default; toggle with F1 or a four-finger tap.</summary>
 [RequireComponent(typeof(BitzLocalServerClient))]
 public sealed class BitzLocalServerPanel : MonoBehaviour
 {
     private BitzLocalServerClient client;
+    private string hostedServerUrl;
     private string playerName;
     private string serverUrlInput;
     private string mapId;
@@ -17,6 +18,7 @@ public sealed class BitzLocalServerPanel : MonoBehaviour
 
     private void Awake()
     {
+        BitzMagicRewardGateway.TryGetHostedServerUrl(out hostedServerUrl);
         client = BitzLocalServerClient.Shared != null ? BitzLocalServerClient.Shared : GetComponent<BitzLocalServerClient>();
         playerName = !string.IsNullOrWhiteSpace(client.PlayerName)
             ? client.PlayerName
@@ -29,10 +31,21 @@ public sealed class BitzLocalServerPanel : MonoBehaviour
         prepareRequestId = Guid.NewGuid().ToString();
     }
 
+    private void OnDestroy()
+    {
+    }
+
     private void OnGUI()
     {
 #if UNITY_EDITOR || DEVELOPMENT_BUILD
         if (!BitzDebugOverlay.Visible) return;
+
+        // Hosted gRPC controls now live inside Tab 3 of the unified mobile Demo Inspector (BitzAdsDiagnostics).
+        if (!string.IsNullOrEmpty(hostedServerUrl))
+        {
+            return;
+        }
+
         if (client == null) client = BitzLocalServerClient.Shared ?? GetComponent<BitzLocalServerClient>();
         if (client == null) return;
 

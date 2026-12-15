@@ -9,7 +9,6 @@
                 <ui:Button text="Browse&#10;" name="Browse" selectable="false" double-click-selects-word="false" triple-click-selects-line="false" class="main-menu-button menu-dist-0" />
                 <ui:Button text="Open Map" name="OpenMap" class="main-menu-button menu-dist-1" />
                 <ui:Button text="Options" name="Options" class="main-menu-button menu-dist-2" />
-                <ui:Button text="Ad Privacy" name="AdPrivacy" class="main-menu-button menu-dist-3" />
                 <ui:Button text="Exit" name="Exit" class="main-menu-button menu-dist-3" />
             </ui:VisualElement>
         </ui:VisualElement>
@@ -19,6 +18,35 @@
             </ui:VisualElement>
             <ui:VisualElement name="MapList" class="h-3-4" style="flex-grow: 1;">
                 <ui:Instance template="MapPreviewCard" />
+            </ui:VisualElement>
+        </ui:VisualElement>
+        <ui:VisualElement name="AccountBackdrop" class="account-backdrop account-hidden" />
+        <ui:VisualElement name="AccountStripeRoot" class="account-stripe-root">
+            <ui:Button name="AccountStripeHeader" focusable="false" class="account-stripe-header">
+                <ui:VisualElement class="account-stripe-left">
+                    <ui:VisualElement name="AccountStatusDot" class="account-status-dot" />
+                    <ui:VisualElement class="account-stripe-text">
+                        <ui:Label text="PLAYER PROFILE" name="AccountCaption" class="account-caption" />
+                        <ui:Label text="Minh_Rhythm" name="AccountActiveName" class="account-active-name" />
+                    </ui:VisualElement>
+                </ui:VisualElement>
+                <ui:VisualElement class="account-stripe-right">
+                    <ui:Label text="v" name="AccountChevron" class="account-chevron" />
+                </ui:VisualElement>
+            </ui:Button>
+            <ui:VisualElement name="AccountStripeMeter" class="account-stripe-meter">
+                <ui:VisualElement name="AccountStripeMeterFill" class="account-stripe-meter-fill" />
+            </ui:VisualElement>
+            <ui:VisualElement name="AccountDropdown" class="account-dropdown account-dropdown-closed">
+                <ui:ScrollView name="AccountOptionList" class="account-option-list" />
+                <ui:VisualElement name="AddAccountRow" class="account-add-row account-hidden">
+                    <ui:TextField name="NewAccountInput" max-length="24" class="account-new-input" />
+                    <ui:Button text="Save" name="ConfirmAddAccountBtn" focusable="false" class="account-save-btn" />
+                </ui:VisualElement>
+                <ui:VisualElement class="account-dropdown-footer">
+                    <ui:Button text="+ Add Profile" name="AddAccountToggleBtn" focusable="false" class="account-footer-btn account-footer-primary" />
+                    <ui:Button text="New Guest" name="NewGuestBtn" focusable="false" class="account-footer-btn" />
+                </ui:VisualElement>
             </ui:VisualElement>
         </ui:VisualElement>
     </ui:VisualElement>

@@ -1,4 +1,3 @@
 {
-  "serverUrl": "https://localhost:5032",
-  "rootCertificateResource": "BitzLocalRewardCA"
+  "serverUrl": "https://bitz.mgads.maik.io.vn"
 }
