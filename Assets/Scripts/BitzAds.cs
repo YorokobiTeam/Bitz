@@ -89,6 +89,7 @@ public sealed class BitzAds : MonoBehaviour
     private BitzAdDiagnosticsFormatter.FormattedAdIssue lastRewardedIssue;
 
     public static bool IsShowing => (instance != null && instance.isShowingFullScreenAd) || MGAdsSdk.IsShowingFullScreenAd;
+    public static bool IsLoadingRewarded => (instance != null && instance.rewardedLoading) || MGAdsSdk.IsLoadingRewarded;
     public static bool IsReady => MGAdsSdk.IsInitialized;
     public static bool IsInitializing => instance != null && instance.initializing;
     public static bool IsGameServerOnline => instance != null && instance.gameServerOnline;
@@ -1044,7 +1045,8 @@ public sealed class BitzAds : MonoBehaviour
                     BitzDemoTelemetryStore.RecordRewardEarned(
                         string.IsNullOrEmpty(earnedReceipt)
                             ? "PoP verified (awaiting S2S /mgads/reward)."
-                            : "PoP verified with signed receipt.");
+                            : "PoP verified with signed receipt.",
+                        ad.Response?.RequestId);
                     if (!string.IsNullOrEmpty(earnedReceipt)) receiptAvailable?.Invoke(earnedReceipt);
                 };
                 ad.OnAdFullScreenContentClosed += () => CompleteRewarded(ad);
