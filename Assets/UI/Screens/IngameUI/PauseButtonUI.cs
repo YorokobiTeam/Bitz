@@ -44,8 +44,9 @@ public class PauseButtonUI : MonoBehaviour
 
     void Update()
     {
-        // hide while the pause menu is open or an ad is showing
-        bool visible = !PauseMenu.isPaused && !BitzAds.IsShowing;
+        // hide while the pause menu is open, OUT OF HP overlay is showing, or an ad is showing
+        bool isDead = BitzHealth.ActiveInstance != null && BitzHealth.ActiveInstance.IsDead;
+        bool visible = !PauseMenu.isPaused && !BitzAds.IsShowing && !isDead;
         button.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
     }
 }

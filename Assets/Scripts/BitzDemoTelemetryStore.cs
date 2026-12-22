@@ -46,6 +46,17 @@ public static class BitzDemoTelemetryStore
         public string RequestId;
     }
 
+    public sealed class PopOutcomeSnapshot
+    {
+        public string TimestampLocal;
+        public bool Verified;
+        public string Badge;
+        public string Summary;
+        public string ServerMessage;
+        public long HttpStatus;
+        public string RequestId;
+    }
+
     private const int MaxEvents = 40;
 
     private static readonly List<TelemetryEvent> events = new List<TelemetryEvent>(MaxEvents);
@@ -63,6 +74,7 @@ public static class BitzDemoTelemetryStore
     public static AdDecisionSnapshot LastRewardedDecision { get; private set; }
     public static AdDecisionSnapshot LastDecision { get; private set; }
     public static BitzAdDiagnosticsFormatter.FormattedAdIssue LastIssue { get; private set; }
+    public static PopOutcomeSnapshot LastPopOutcome { get; private set; }
     public static string LastErrorSummary { get; private set; }
     public static string LastErrorRequestId { get; private set; }
     public static int TotalAdsLoaded { get; private set; }
@@ -241,6 +253,26 @@ public static class BitzDemoTelemetryStore
         var httpShort = issue.HttpStatus > 0 ? $" ({issue.HttpStatus})" : "";
         formatHealth[issue.Format] = issue.CodeLabel + httpShort;
 
+        if (string.Equals(issue.Format, "REWARDED", StringComparison.OrdinalIgnoreCase))
+        {
+            var isPopReject = error != null &&
+                (error.Code == AdErrorCode.VerificationRejected
+                 || error.Code == AdErrorCode.Expired
+                 || error.Stage == AdErrorStage.PlaybackVerification);
+            LastPopOutcome = new PopOutcomeSnapshot
+            {
+                TimestampLocal = issue.TimestampLocal,
+                Verified = false,
+                Badge = isPopReject
+                    ? $"BLOCKED BY BACKEND · {issue.CodeLabel}"
+                    : $"FAILED · {issue.CodeLabel}",
+                Summary = issue.Headline,
+                ServerMessage = !string.IsNullOrWhiteSpace(issue.RawServerMessage) ? issue.RawServerMessage : issue.LikelyCause,
+                HttpStatus = issue.HttpStatus,
+                RequestId = issue.RequestId
+            };
+        }
+
         AddEvent(new TelemetryEvent
         {
             TimestampLocal = issue.TimestampLocal,
@@ -253,17 +285,32 @@ public static class BitzDemoTelemetryStore
         return issue;
     }
 
-    public static void RecordRewardEarned(string note)
+    public static void RecordRewardEarned(string note, string requestId = null)
     {
         TotalRewardsEarned++;
+        var now = DateTime.Now.ToString("HH:mm:ss");
+        var resolvedReqId = !string.IsNullOrWhiteSpace(requestId)
+            ? requestId.Trim()
+            : LastRewardedDecision?.RequestId ?? "";
+        var summary = note ?? "PoP verified; awaiting Bitz-Server S2S / receipt confirmation.";
+        LastPopOutcome = new PopOutcomeSnapshot
+        {
+            TimestampLocal = now,
+            Verified = true,
+            Badge = "PASS · POP VERIFIED",
+            Summary = summary,
+            ServerMessage = "All PoP chunk challenges accepted on real-time schedule.",
+            HttpStatus = 200,
+            RequestId = resolvedReqId
+        };
         AddEvent(new TelemetryEvent
         {
-            TimestampLocal = DateTime.Now.ToString("HH:mm:ss"),
+            TimestampLocal = now,
             Format = "REWARDED",
             Kind = "Reward",
             Badge = "POP VERIFIED",
-            Summary = note ?? "PoP verified; awaiting Bitz-Server S2S / receipt confirmation.",
-            RequestId = ""
+            Summary = summary,
+            RequestId = resolvedReqId
         });
     }
 
@@ -288,6 +335,7 @@ public static class BitzDemoTelemetryStore
         TotalNoFills = 0;
         TotalRewardsEarned = 0;
         LastIssue = null;
+        LastPopOutcome = null;
         LastErrorSummary = null;
         LastErrorRequestId = null;
         formatHealth["BANNER"] = "Idle";

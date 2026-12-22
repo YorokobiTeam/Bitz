@@ -10,6 +10,12 @@ using UnityEngine.Video;
 public sealed class BitzAdsDiagnostics : MonoBehaviour
 {
     private const float VirtualReferenceHeight = 900f;
+    private const float SabotageSpeedMultiplier = 5f;
+    private const float SabotageCheckIntervalSeconds = 0.25f;
+    private const float ArmedSabotageStartPlayheadSeconds = 0.25f;
+    private const float ArmedSabotageTimeoutSeconds = 45f;
+
+    private enum PopSabotageMode { None, ArmedSpeed5x, ActiveSpeed5x }
 
     private int activeTab;
     private Vector2 scrollPos;
@@ -17,6 +23,12 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
     private string copiedNote = "";
     private float copiedNoteUntil;
     private string lastChaosNote = "";
+    private PopSabotageMode popSabotageMode;
+    private float popSabotageArmedUntil;
+    private VideoPlayer sabotagePlayer;
+    private float lastSabotageCheckRealTime;
+    private double lastSabotageCheckVideoTime;
+    private bool sabotageUsingTimeHop;
 
     private BitzMagicRewardGateway hostedGateway;
     private string hostedServerUrl;
@@ -36,10 +48,12 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
     private GUIStyle activeTabStyle;
     private GUIStyle textFieldStyle;
     private GUIStyle errorBoxStyle;
+    private GUIStyle passBoxStyle;
     private Texture2D darkBgTex;
     private Texture2D cardBgTex;
     private Texture2D tabActiveTex;
     private Texture2D errorBgTex;
+    private Texture2D passBgTex;
 
     private static readonly string[] TabTitles = { "1. Allocation", "2. Clicks & Billing", "3. Server & PoP" };
 
@@ -66,6 +80,73 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
         if (cardBgTex != null) Destroy(cardBgTex);
         if (tabActiveTex != null) Destroy(tabActiveTex);
         if (errorBgTex != null) Destroy(errorBgTex);
+        if (passBgTex != null) Destroy(passBgTex);
+    }
+
+    private void Update()
+    {
+        if (popSabotageMode == PopSabotageMode.None) return;
+
+        if (popSabotageMode == PopSabotageMode.ArmedSpeed5x)
+        {
+            if (Time.unscaledTime > popSabotageArmedUntil)
+            {
+                popSabotageMode = PopSabotageMode.None;
+                lastChaosNote = "Auto 5x timed out waiting for Rewarded video playback to start.";
+                return;
+            }
+
+            var candidate = FindActiveAdVideoPlayer();
+            // Wait until PoP /start has succeeded and VideoPlayer is actively advancing past 0.25s.
+            if (candidate != null && candidate.isPrepared && candidate.isPlaying && candidate.time >= ArmedSabotageStartPlayheadSeconds)
+            {
+                EngageSpeed5xOnPlayer(candidate, autoTriggered: true);
+            }
+            return;
+        }
+
+        if (popSabotageMode == PopSabotageMode.ActiveSpeed5x)
+        {
+            if (sabotagePlayer == null || !sabotagePlayer.gameObject.activeInHierarchy)
+            {
+                popSabotageMode = PopSabotageMode.None;
+                sabotagePlayer = null;
+                return;
+            }
+
+            if (sabotagePlayer.canSetPlaybackSpeed && sabotagePlayer.playbackSpeed < SabotageSpeedMultiplier - 0.1f)
+            {
+                sabotagePlayer.playbackSpeed = SabotageSpeedMultiplier;
+            }
+
+            var now = Time.unscaledTime;
+            if (!sabotagePlayer.isPlaying || now - lastSabotageCheckRealTime < SabotageCheckIntervalSeconds) return;
+
+            var deltaReal = now - lastSabotageCheckRealTime;
+            var currentTime = sabotagePlayer.time;
+            var deltaVideo = currentTime - lastSabotageCheckVideoTime;
+
+            // Windows Media Foundation / mobile decoders often clamp or ignore playbackSpeed=5x on fMP4
+            // when audio is routed to an AudioSource. Fall back to discrete 5x time-hops so the PoP
+            // playhead crosses chunk boundaries early and sends a real early challenge to the backend.
+            if (deltaVideo < deltaReal * 2.5d && sabotagePlayer.canSetTime)
+            {
+                sabotageUsingTimeHop = true;
+                var maxTarget = sabotagePlayer.length > 0.25
+                    ? sabotagePlayer.length - 0.15
+                    : currentTime + deltaReal * SabotageSpeedMultiplier;
+                var nextTime = Math.Min(currentTime + deltaReal * SabotageSpeedMultiplier, maxTarget);
+                sabotagePlayer.time = nextTime;
+                currentTime = nextTime;
+            }
+
+            lastSabotageCheckRealTime = now;
+            lastSabotageCheckVideoTime = currentTime;
+
+            var modeTag = sabotageUsingTimeHop ? "time-hop 5x fallback" : $"native playbackSpeed={sabotagePlayer.playbackSpeed:0.0}x";
+            var lenText = sabotagePlayer.length > 0 ? $"{sabotagePlayer.length:0.1}s" : "?";
+            lastChaosNote = $"5x sabotage running ({modeTag}) · playhead {currentTime:0.1}s / {lenText} — awaiting PoP HTTP 409 EARLY_ANSWER...";
+        }
     }
 
     private void HandleAccountChanged(string _)
@@ -394,18 +475,84 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
 
         // PoP Anti-Cheat Tests
         GUILayout.BeginVertical(cardStyle);
-        GUILayout.Label("Proof-of-Playback (PoP) Anti-Cheat Tests (Use Mid-Video)", subHeaderStyle);
-        GUI.enabled = BitzAds.IsShowing;
+        GUILayout.Label("Proof-of-Playback (PoP) Anti-Cheat Tests", subHeaderStyle);
+
+        var activePlayer = FindActiveAdVideoPlayer();
+        var hasVideoPlayer = activePlayer != null;
+        if (hasVideoPlayer)
+        {
+            var lenText = activePlayer.length > 0 ? $"{activePlayer.length:0.1}s" : "?";
+            var stateLabel = activePlayer.isPlaying ? "PLAYING" : activePlayer.isPrepared ? "PREPARED" : "PREPARING";
+            GUILayout.Label(
+                $"VideoPlayer [{stateLabel}]  {activePlayer.time:0.1}s / {lenText}  |  speed={activePlayer.playbackSpeed:0.0}x  |  canSpeed={activePlayer.canSetPlaybackSpeed}  canSeek={activePlayer.canSetTime}",
+                monoStyle);
+        }
+        else if (BitzAds.IsLoadingRewarded)
+        {
+            GUILayout.Label("Downloading Rewarded PoP video chunks & preparing VideoPlayer...", monoStyle);
+        }
+        else if (BitzAds.IsShowing)
+        {
+            GUILayout.Label("Static fullscreen ad showing (no VideoPlayer). PoP only runs on Rewarded video.", labelStyle);
+        }
+        else
+        {
+            GUILayout.Label("No Rewarded video active. Use a launcher below to test real backend PoP verification.", labelStyle);
+        }
+
+        GUILayout.Space(4);
+        var canLaunchRewarded = BitzAds.AdvertisingAllowed && BitzAds.IsReady && BitzAds.IsGameServerOnline && !BitzAds.IsShowing && !BitzAds.IsLoadingRewarded;
+        GUI.enabled = canLaunchRewarded;
         GUILayout.BeginHorizontal();
-        if (GUILayout.Button("Sabotage: Speed 5x", buttonStyle, GUILayout.Height(42))) TriggerSpeedUp();
-        if (GUILayout.Button("Sabotage: Seek End", buttonStyle, GUILayout.Height(42))) TriggerSeekToEnd();
+        if (GUILayout.Button("Launch Rewarded (Normal)", buttonStyle, GUILayout.Height(42)))
+            LaunchRewardedForPopTest(autoSabotage5x: false);
+        if (GUILayout.Button("Launch Rewarded + Auto 5x Speed", activeTabStyle, GUILayout.Height(42)))
+            LaunchRewardedForPopTest(autoSabotage5x: true);
         GUILayout.EndHorizontal();
+
+        GUILayout.Space(4);
+        GUI.enabled = hasVideoPlayer;
+        GUILayout.BeginHorizontal();
+        var speedBtnLabel = popSabotageMode == PopSabotageMode.ActiveSpeed5x ? "Speed 5x ACTIVE (Re-apply)" : "Sabotage: Speed 5x";
+        if (GUILayout.Button(speedBtnLabel, popSabotageMode == PopSabotageMode.ActiveSpeed5x ? activeTabStyle : buttonStyle, GUILayout.Height(42)))
+            TriggerSpeedUp();
+        if (GUILayout.Button("Sabotage: Seek End", buttonStyle, GUILayout.Height(42)))
+            TriggerSeekToEnd();
+        GUILayout.EndHorizontal();
+
+        GUI.enabled = hasVideoPlayer || BitzAds.IsShowing;
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("Sabotage: Destroy View", buttonStyle, GUILayout.Height(42))) TriggerDestroyOverlay();
         if (GUILayout.Button("Sabotage: Disable View", buttonStyle, GUILayout.Height(42))) TriggerDisableOverlay();
         GUILayout.EndHorizontal();
         GUI.enabled = true;
-        if (!string.IsNullOrEmpty(lastChaosNote)) GUILayout.Label(lastChaosNote, labelStyle);
+
+        if (!string.IsNullOrEmpty(lastChaosNote))
+        {
+            GUILayout.Space(4);
+            GUILayout.Label(lastChaosNote, labelStyle);
+        }
+
+        var popOutcome = BitzDemoTelemetryStore.LastPopOutcome;
+        if (popOutcome != null)
+        {
+            GUILayout.Space(6);
+            GUILayout.BeginVertical(popOutcome.Verified ? passBoxStyle : errorBoxStyle);
+            var httpPart = popOutcome.HttpStatus > 0 ? $" (HTTP {popOutcome.HttpStatus})" : "";
+            GUILayout.Label($"[{popOutcome.TimestampLocal}] {popOutcome.Badge}{httpPart}", subHeaderStyle);
+            GUILayout.Label(popOutcome.Summary, labelStyle);
+            if (!string.IsNullOrEmpty(popOutcome.ServerMessage))
+                GUILayout.Label("Server: " + popOutcome.ServerMessage, monoStyle);
+            if (!string.IsNullOrEmpty(popOutcome.RequestId))
+            {
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("ReqID: " + popOutcome.RequestId, monoStyle);
+                if (GUILayout.Button("Copy Req ID", buttonStyle, GUILayout.Width(130), GUILayout.Height(34)))
+                    CopyToClipboard(popOutcome.RequestId, "Copied PoP Request ID!");
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.EndVertical();
+        }
         GUILayout.EndVertical();
     }
 
@@ -474,46 +621,167 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
         finally { serverBusy = false; }
     }
 
+    private void LaunchRewardedForPopTest(bool autoSabotage5x)
+    {
+        if (autoSabotage5x)
+        {
+            popSabotageMode = PopSabotageMode.ArmedSpeed5x;
+            popSabotageArmedUntil = Time.unscaledTime + ArmedSabotageTimeoutSeconds;
+            sabotagePlayer = null;
+            sabotageUsingTimeHop = false;
+            lastChaosNote = "Loading Rewarded video — will engage 5x speed right after PoP /start begins playback...";
+            BitzDemoTelemetryStore.RecordServerOrReward("POP", "AUTO 5X ARMED", lastChaosNote);
+        }
+        else
+        {
+            popSabotageMode = PopSabotageMode.None;
+            sabotagePlayer = null;
+            sabotageUsingTimeHop = false;
+            lastChaosNote = "Loading Rewarded video for normal PoP verification (watch to end or press F1 mid-video to sabotage).";
+        }
+
+        BitzAds.ShowSandboxRewardedTest(result =>
+        {
+            if (this == null) return;
+            popSabotageMode = PopSabotageMode.None;
+            sabotagePlayer = null;
+            var outcome = BitzDemoTelemetryStore.LastPopOutcome;
+            if (result == BitzAds.RewardedDisplayResult.VerificationPending)
+            {
+                lastChaosNote = "PoP test finished — backend ACCEPTED playback and issued a signed reward receipt.";
+            }
+            else if (result == BitzAds.RewardedDisplayResult.Closed)
+            {
+                lastChaosNote = "Rewarded ad closed early by user (no reward granted).";
+            }
+            else if (outcome != null && !outcome.Verified)
+            {
+                lastChaosNote = $"PoP test finished ({result}) — {outcome.Badge} (HTTP {outcome.HttpStatus}): {outcome.ServerMessage}";
+            }
+            else
+            {
+                lastChaosNote = $"Rewarded test ended: {result}.";
+            }
+            Debug.Log("[PoP Test] " + lastChaosNote);
+        });
+    }
+
     private void TriggerSpeedUp()
     {
-        var overlay = GameObject.Find("mGAdsFullScreenVideo");
-        var player = overlay != null ? overlay.GetComponent<VideoPlayer>() : null;
-        if (player == null) { lastChaosNote = "No active VideoPlayer found."; return; }
-        player.playbackSpeed = 5f;
-        lastChaosNote = "Set VideoPlayer.playbackSpeed = 5x (PoP rejects EARLY_ANSWER).";
+        var player = FindActiveAdVideoPlayer();
+        if (player == null)
+        {
+            lastChaosNote = BitzAds.IsShowing
+                ? "Active fullscreen ad has no VideoPlayer (static image Interstitial). Launch a Rewarded video to test PoP."
+                : "No active Rewarded VideoPlayer found. Click 'Launch Rewarded + Auto 5x Speed' above.";
+            return;
+        }
+        EngageSpeed5xOnPlayer(player, autoTriggered: false);
+    }
+
+    private void EngageSpeed5xOnPlayer(VideoPlayer player, bool autoTriggered)
+    {
+        sabotagePlayer = player;
+        popSabotageMode = PopSabotageMode.ActiveSpeed5x;
+        sabotageUsingTimeHop = false;
+        lastSabotageCheckRealTime = Time.unscaledTime;
+        lastSabotageCheckVideoTime = player.time;
+
+        var nativeSupported = player.canSetPlaybackSpeed;
+        if (nativeSupported)
+        {
+            player.playbackSpeed = SabotageSpeedMultiplier;
+        }
+        else if (player.canSetTime)
+        {
+            sabotageUsingTimeHop = true;
+            var maxTarget = player.length > 0.25 ? player.length - 0.15 : player.time + 2.5;
+            var hopped = Math.Min(player.time + 2.2, maxTarget);
+            player.time = hopped;
+            lastSabotageCheckVideoTime = hopped;
+        }
+
+        var prefix = autoTriggered ? "Auto-engaged" : "Engaged";
+        var method = nativeSupported
+            ? $"playbackSpeed={SabotageSpeedMultiplier:0}x (with time-hop fallback if decoder clamps)"
+            : player.canSetTime
+                ? "time-hop 5x fallback (decoder canSetPlaybackSpeed=false)"
+                : "decoder reports canSetPlaybackSpeed=false & canSetTime=false";
+        lastChaosNote = $"{prefix} 5x speed: {method}. Expect backend HTTP 409 EARLY_ANSWER.";
         BitzDemoTelemetryStore.RecordServerOrReward("POP", "SABOTAGE 5X", lastChaosNote);
         Debug.LogWarning("[PoP Chaos] " + lastChaosNote);
     }
 
     private void TriggerSeekToEnd()
     {
-        var overlay = GameObject.Find("mGAdsFullScreenVideo");
-        var player = overlay != null ? overlay.GetComponent<VideoPlayer>() : null;
-        if (player == null) { lastChaosNote = "No active VideoPlayer found."; return; }
-        player.time = player.length > 0.2 ? player.length - 0.1 : 15.0;
-        lastChaosNote = "Jumped VideoPlayer.time to end (PoP rejects EARLY_ANSWER).";
+        var player = FindActiveAdVideoPlayer();
+        if (player == null)
+        {
+            lastChaosNote = BitzAds.IsShowing
+                ? "Active fullscreen ad has no VideoPlayer (static image Interstitial). Launch a Rewarded video to test PoP."
+                : "No active Rewarded VideoPlayer found.";
+            return;
+        }
+        if (!player.canSetTime)
+        {
+            lastChaosNote = "VideoPlayer.canSetTime is false on this platform/stream; try Speed 5x or Destroy View.";
+            return;
+        }
+        var target = player.length > 0.2 ? player.length - 0.15 : 15.0;
+        player.time = target;
+        lastChaosNote = $"Jumped VideoPlayer.time -> {target:0.1}s (expect backend HTTP 409 EARLY_ANSWER).";
         BitzDemoTelemetryStore.RecordServerOrReward("POP", "SABOTAGE SEEK", lastChaosNote);
         Debug.LogWarning("[PoP Chaos] " + lastChaosNote);
     }
 
     private void TriggerDestroyOverlay()
     {
-        var overlay = GameObject.Find("mGAdsFullScreenVideo");
+        var overlay = FindActiveAdOverlayObject();
         if (overlay == null) { lastChaosNote = "No active ad overlay found."; return; }
+        popSabotageMode = PopSabotageMode.None;
+        sabotagePlayer = null;
         Destroy(overlay);
-        lastChaosNote = "Destroyed mGAdsFullScreenVideo (clean abort, no reward).";
+        lastChaosNote = "Destroyed active mGAdsFullScreenVideo (clean abort, no reward).";
         BitzDemoTelemetryStore.RecordServerOrReward("POP", "SABOTAGE DESTROY", lastChaosNote);
         Debug.LogWarning("[PoP Chaos] " + lastChaosNote);
     }
 
     private void TriggerDisableOverlay()
     {
-        var overlay = GameObject.Find("mGAdsFullScreenVideo");
+        var overlay = FindActiveAdOverlayObject();
         if (overlay == null) { lastChaosNote = "No active ad overlay found."; return; }
+        popSabotageMode = PopSabotageMode.None;
+        sabotagePlayer = null;
         overlay.SetActive(false);
-        lastChaosNote = "Deactivated mGAdsFullScreenVideo (clean abort, no reward).";
+        lastChaosNote = "Deactivated active mGAdsFullScreenVideo (clean abort, no reward).";
         BitzDemoTelemetryStore.RecordServerOrReward("POP", "SABOTAGE DISABLE", lastChaosNote);
         Debug.LogWarning("[PoP Chaos] " + lastChaosNote);
+    }
+
+    // Never rely on GameObject.Find("mGAdsFullScreenVideo"): a preloaded static interstitial shares
+    // that exact name with no VideoPlayer and would shadow an active Rewarded video.
+    private static VideoPlayer FindActiveAdVideoPlayer()
+    {
+        var players = FindObjectsByType<VideoPlayer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+        VideoPlayer prepared = null;
+        VideoPlayer fallback = null;
+        for (var i = 0; i < players.Length; i++)
+        {
+            var p = players[i];
+            if (p == null || !string.Equals(p.gameObject.name, "mGAdsFullScreenVideo", StringComparison.Ordinal))
+                continue;
+            if (p.isPlaying) return p;
+            if (p.isPrepared && prepared == null) prepared = p;
+            else if (fallback == null) fallback = p;
+        }
+        return prepared ?? fallback;
+    }
+
+    private static GameObject FindActiveAdOverlayObject()
+    {
+        var player = FindActiveAdVideoPlayer();
+        if (player != null) return player.gameObject;
+        return GameObject.Find("mGAdsFullScreenVideo");
     }
 
     private void CopyToClipboard(string value, string feedback)
@@ -540,6 +808,7 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
         cardBgTex = MakeSolidTex(new Color(0.13f, 0.15f, 0.22f, 0.96f));
         tabActiveTex = MakeSolidTex(new Color(0.20f, 0.48f, 0.85f, 1f));
         errorBgTex = MakeSolidTex(new Color(0.36f, 0.11f, 0.14f, 0.95f));
+        passBgTex = MakeSolidTex(new Color(0.10f, 0.30f, 0.19f, 0.95f));
 
         boxStyle = new GUIStyle(GUI.skin.box)
         {
@@ -556,6 +825,9 @@ public sealed class BitzAdsDiagnostics : MonoBehaviour
 
         errorBoxStyle = new GUIStyle(cardStyle);
         errorBoxStyle.normal.background = errorBgTex;
+
+        passBoxStyle = new GUIStyle(cardStyle);
+        passBoxStyle.normal.background = passBgTex;
 
         headerStyle = new GUIStyle(GUI.skin.label)
         {

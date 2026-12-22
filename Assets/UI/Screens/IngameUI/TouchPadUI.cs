@@ -75,8 +75,9 @@ public class TouchPadsUI : MonoBehaviour
 
     void Update()
     {
+        bool isDead = BitzHealth.ActiveInstance != null && BitzHealth.ActiveInstance.IsDead;
         bool show = (showOnDesktop || Application.isMobilePlatform)
-                    && !PauseMenu.isPaused && !BitzAds.IsShowing;
+                    && !PauseMenu.isPaused && !BitzAds.IsShowing && !isDead;
         container.style.display = show ? DisplayStyle.Flex : DisplayStyle.None;
     }
 }
